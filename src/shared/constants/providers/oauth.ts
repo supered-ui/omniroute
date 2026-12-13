@@ -134,6 +134,40 @@ export const OAUTH_PROVIDERS = {
     freeNote:
       "The official Antigravity client includes a weekly baseline quota. Antigravity restricts where you can use its credentials.",
   },
+  "agy-acp": {
+    id: "agy-acp",
+    serviceKinds: ["llm"],
+    alias: "agy-acp",
+    name: "Antigravity CLI (ACP)",
+    icon: "terminal",
+    color: "#D97706",
+    textIcon: "AGCP",
+    website: "https://antigravity.google",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    hasFree: true,
+    authHint:
+      "Sign in through the official Antigravity CLI from the dashboard. The CLI owns the account; OmniRoute never replays its token.",
+    freeNote:
+      "The official Antigravity client includes a weekly baseline quota. This path runs the unmodified CLI over ACP.",
+  },
+  "google-ai-ultra-hermes": {
+    id: "google-ai-ultra-hermes",
+    serviceKinds: ["llm"],
+    alias: "gau",
+    name: "Google AI Ultra (Hermes)",
+    icon: "auto_awesome",
+    color: "#4285F4",
+    textIcon: "GAU",
+    website: "https://portal.nousresearch.com",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    hasFree: false,
+    authHint:
+      "Sign in with the Google account that holds your AI Ultra plan. The sign-in uses the same Desktop OAuth client, PKCE and DPoP flow as Hermes, and inference goes straight to generativelanguage.googleapis.com under the Gemini API Unpaid Services terms.",
+    freeNote:
+      "Requires a Google AI Ultra plan. The desktop-config client pair is fetched from Nous Research's Portal at sign-in and refresh.",
+  },
   kiro: {
     id: "kiro",
     serviceKinds: ["llm"],
