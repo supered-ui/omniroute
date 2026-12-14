@@ -130,6 +130,7 @@ export default function ProxyRegistryManager({
   const bulkImportDescId = useId();
 
   const editingId = useMemo(() => form.id || "", [form.id]);
+  const editingRelay = items.find((item) => item.id === editingId)?.relayInfo;
 
   const loadHealth = useCallback(() => loadProxyHealth(setHealthById), []);
   const loadAllUsage = useCallback(
@@ -226,7 +227,7 @@ export default function ProxyRegistryManager({
       username: "",
       password: "",
       region: item.region || "",
-      notes: item.notes || "",
+      notes: item.relayInfo?.isRelay ? (item.relayInfo.userNotes ?? "") : item.notes || "",
       status: item.status || "active",
       family: item.family || "auto",
     });
@@ -270,6 +271,22 @@ export default function ProxyRegistryManager({
 
   const handleRepairRelay = async (item: ProxyItem) => {
     if (repairingId || !item.relayInfo?.isRelay) return;
+    const refreshRecovered = () => {
+      setTestById((prev) => ({ ...prev, [item.id]: null }));
+      void load();
+    };
+    const enabled =
+      (item.type === "cloudflare" && showCloudflareRelay) ||
+      (item.type === "vercel" && showVercelRelay) ||
+      (item.type === "deno" && showDenoRelay);
+    if (onRedeployRelay && !enabled) {
+      setRepairErrorById((prev) => ({ ...prev, [item.id]: t("relayDeploymentDisabled") }));
+      return;
+    }
+    if (item.type === "cloudflare" && onRedeployRelay) {
+      onRedeployRelay(item, refreshRecovered);
+      return;
+    }
     setRepairingId(item.id);
     setRepairErrorById((prev) => {
       const next = { ...prev };
@@ -286,7 +303,7 @@ export default function ProxyRegistryManager({
       const data = parsed.success ? parsed.data : {};
       if (!res.ok) {
         if (res.status === 409 && onRedeployRelay) {
-          onRedeployRelay(item);
+          onRedeployRelay(item, refreshRecovered);
           return;
         }
         const message =
@@ -327,7 +344,9 @@ export default function ProxyRegistryManager({
       host: (form.host || "").trim(),
       port: Number(form.port || 8080),
       region: (form.region || "").trim() || null,
-      notes: (form.notes || "").trim() || null,
+      ...(!editingRelay?.isRelay || form.notes !== (editingRelay.userNotes ?? "")
+        ? { notes: form.notes.trim() || null }
+        : {}),
       status: form.status,
       family: form.family || "auto",
     };
@@ -861,7 +880,11 @@ export default function ProxyRegistryManager({
                         </Button>
                         {item.relayInfo?.isRelay &&
                           (item.relayInfo.repairMode === "redeploy" ||
-                            item.relayInfo.repairMode === "recovered") && (
+                            item.relayInfo.deployment?.pending ||
+                            testById[item.id]?.authStatus === "rejected" ||
+                            (item.type === "cloudflare" &&
+                              showCloudflareRelay &&
+                              onRedeployRelay)) && (
                             <Button
                               size="sm"
                               variant="ghost"
@@ -870,12 +893,23 @@ export default function ProxyRegistryManager({
                               loading={repairingId === item.id}
                               title={t("relayRepairTooltip")}
                             >
-                              {t("repair")}
+                              {item.relayInfo.authMissing ||
+                              item.relayInfo.deployment?.pending ||
+                              testById[item.id]?.authStatus === "rejected"
+                                ? t("repair")
+                                : t("relayRedeploy")}
                             </Button>
                           )}
+                        {item.relayInfo?.deployment?.pending && (
+                          <Badge variant="warning" size="sm" className="ml-1">
+                            {t("relayDeploymentPending")}
+                          </Badge>
+                        )}
                         {item.relayInfo?.isRelay && item.relayInfo.authMissing && (
                           <Badge variant="warning" size="sm" className="ml-1">
-                            {t("relayAuthMissing")}
+                            {item.relayInfo.authState === "undecryptable"
+                              ? t("relayAuthUnreadable")
+                              : t("relayAuthMissing")}
                           </Badge>
                         )}
                         {repairErrorById[item.id] && (
@@ -883,7 +917,7 @@ export default function ProxyRegistryManager({
                             className="ml-1 text-3xs text-error"
                             title={repairErrorById[item.id]}
                           >
-                            {t("relayRepairError")}
+                            {repairErrorById[item.id]}
                           </span>
                         )}
                         <Button
@@ -938,9 +972,11 @@ export default function ProxyRegistryManager({
             />
             <Select
               label={t("labelType")}
+              disabled={editingRelay?.isRelay}
               value={form.type}
               onChange={(e) => setForm((prev) => ({ ...prev, type: e.target.value }))}
             >
+              {editingRelay?.isRelay && <option value={form.type}>{form.type}</option>}
               <option value="http">HTTP</option>
               <option value="https">HTTPS</option>
               <option value="socks5">SOCKS5</option>
@@ -968,6 +1004,7 @@ export default function ProxyRegistryManager({
             />
             <Input
               label={t("labelUsername")}
+              disabled={editingRelay?.isRelay}
               value={form.username}
               autoComplete="off"
               data-1p-ignore="true"
@@ -978,6 +1015,7 @@ export default function ProxyRegistryManager({
             <Input
               type="password"
               label={t("labelPassword")}
+              disabled={editingRelay?.isRelay}
               value={form.password}
               autoComplete="new-password"
               data-1p-ignore="true"

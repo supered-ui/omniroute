@@ -6,7 +6,10 @@ import { Button, Input, Modal } from "@/shared/components";
 import Icon from "@/shared/components/Icon";
 import Notice from "@/shared/components/Notice";
 
+import type { ProxyItem } from "../proxyRegistryTypes";
+
 interface CloudflareRelayModalProps {
+  selected?: ProxyItem;
   isOpen: boolean;
   onClose: () => void;
   onDeployed: (poolProxyId: string, relayUrl: string) => void;
@@ -18,19 +21,33 @@ export default function CloudflareRelayModal({
   isOpen,
   onClose,
   onDeployed,
+  selected,
 }: CloudflareRelayModalProps) {
   const t = useTranslations("settings");
   const [accountId, setAccountId] = useState("");
   const [apiToken, setApiToken] = useState("");
   const [projectName, setProjectName] = useState(
-    process.env.NEXT_PUBLIC_CLOUDFLARE_RELAY_DEFAULT_PROJECT || "omniroute-relay"
+    selected?.relayInfo?.deployment?.projectName ||
+      (selected
+        ? ""
+        : process.env.NEXT_PUBLIC_CLOUDFLARE_RELAY_DEFAULT_PROJECT || "omniroute-relay")
   );
+  const pending = selected?.relayInfo?.deployment?.pending;
+  const [replaceAuth, setReplaceAuth] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleDeploy = async () => {
     if (!accountId.trim() || !apiToken.trim()) {
       setError(t("cloudflareRelayCredsRequired"));
+      return;
+    }
+    if (selected && !projectName.trim()) {
+      setError(t("cloudflareRelayNameRequired"));
+      return;
+    }
+    if (selected?.relayInfo?.authMissing && !pending && !replaceAuth) {
+      setError(t("cloudflareConfirmReplacement"));
       return;
     }
     setDeploying(true);
@@ -43,18 +60,25 @@ export default function CloudflareRelayModal({
           accountId: accountId.trim(),
           apiToken: apiToken.trim(),
           projectName: projectName.trim(),
+          ...(selected ? { proxyId: selected.id, replaceAuth } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setError(data.error?.message || t("cloudflareRelayDeployFailed"));
+        setError(
+          data.error?.details?.pending
+            ? [data.error?.message, t("cloudflareRelayPending")].filter(Boolean).join(" ")
+            : data.error?.message || t("cloudflareRelayDeployFailed")
+        );
+      } else if (selected && (data.poolProxyId !== selected.id || data.verified !== true)) {
+        setError(t("cloudflareRelayPending"));
       } else {
         setApiToken("");
         onDeployed(data.poolProxyId as string, data.relayUrl as string);
         onClose();
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("unknownError"));
+    } catch {
+      setError(t("cloudflareRelayPending"));
     } finally {
       setDeploying(false);
     }
@@ -88,6 +112,28 @@ export default function CloudflareRelayModal({
           <p className="text-text-muted">{t("cloudflareRelayTokenHowto")}</p>
         </div>
 
+        {selected && (
+          <div className="space-y-2 text-sm">
+            <p>{t("cloudflareRelaySelected", { name: selected.name, host: selected.host })}</p>
+            {selected.relayInfo?.authState === "undecryptable" && (
+              <p className="text-warning">{t("cloudflareRestoreKey")}</p>
+            )}
+            {pending ? (
+              <p>{t("cloudflareRelayPending")}</p>
+            ) : (
+              <label className="flex items-start gap-2">
+                <input
+                  id="cloudflare-replace-auth"
+                  type="checkbox"
+                  checked={replaceAuth}
+                  disabled={deploying}
+                  onChange={(event) => setReplaceAuth(event.target.checked)}
+                />
+                {t("cloudflareReplaceAuth")}
+              </label>
+            )}
+          </div>
+        )}
         <div className="space-y-3">
           <Input
             id="cloudflare-account-id"

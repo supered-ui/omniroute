@@ -15,6 +15,7 @@ export default function ProxyPoolTab() {
   const [vercelModalOpen, setVercelModalOpen] = useState(false);
   const [denoModalOpen, setDenoModalOpen] = useState(false);
   const [cloudflareModalOpen, setCloudflareModalOpen] = useState(false);
+  const [recovery, setRecovery] = useState<{ proxy: ProxyItem; refresh: () => void } | null>(null);
 
   const showVercelRelay = process.env.NEXT_PUBLIC_VERCEL_RELAY_ENABLED !== "false";
   const showDenoRelay = process.env.NEXT_PUBLIC_DENO_RELAY_ENABLED !== "false";
@@ -27,10 +28,13 @@ export default function ProxyPoolTab() {
   const handleCloudflareDeployed = (_poolProxyId: string, relayUrl: string) => {
     notifySuccess(relayUrl, t("cloudflareRelaySuccess"));
   };
-  const handleRedeployRelay = (proxy: ProxyItem) => {
+  const handleRedeployRelay = (proxy: ProxyItem, refresh: () => void) => {
     if (proxy.type === "vercel") setVercelModalOpen(true);
     else if (proxy.type === "deno") setDenoModalOpen(true);
-    else if (proxy.type === "cloudflare") setCloudflareModalOpen(true);
+    else if (proxy.type === "cloudflare" && showCloudflareRelay) {
+      setRecovery({ proxy, refresh });
+      setCloudflareModalOpen(true);
+    }
   };
 
   return (
@@ -55,11 +59,24 @@ export default function ProxyPoolTab() {
         onClose={() => setDenoModalOpen(false)}
         onDeployed={handleVercelDeployed}
       />
-      <CloudflareRelayModal
-        isOpen={cloudflareModalOpen}
-        onClose={() => setCloudflareModalOpen(false)}
-        onDeployed={handleCloudflareDeployed}
-      />
+      {cloudflareModalOpen && (
+        <CloudflareRelayModal
+          isOpen
+          selected={recovery?.proxy}
+          onClose={() => {
+            setCloudflareModalOpen(false);
+            setRecovery(null);
+          }}
+          onDeployed={
+            recovery
+              ? (_id, url) => {
+                  notifySuccess(url, t("cloudflareRelayVerified"));
+                  recovery.refresh();
+                }
+              : handleCloudflareDeployed
+          }
+        />
+      )}
     </div>
   );
 }
