@@ -1500,6 +1500,18 @@ async function fetchUsageCacheForSync(
   return { connectionId: connection.id, cache, codexFence, appServerBinding, appServerAccountKey };
 }
 
+async function listConnectionsForQuotaSync(
+  allowAgyCli: boolean
+): Promise<ProviderConnectionLike[]> {
+  const connectionRows = (await getProviderConnections({
+    isActive: true,
+  })) as unknown as ProviderConnectionLike[];
+  return connectionRows.filter(
+    (connection) =>
+      isSupportedUsageConnection(connection) && (allowAgyCli || !isAgyAcpConnection(connection))
+  );
+}
+
 export async function syncAllProviderLimits(
   options: {
     source?: SyncSource;
@@ -1515,13 +1527,7 @@ export async function syncAllProviderLimits(
 }> {
   const { source = "manual", concurrency = 5 } = options;
   const allowAgyCli = options.allowAgyCli ?? source === "scheduled";
-  const connectionRows = (await getProviderConnections({
-    isActive: true,
-  })) as unknown as ProviderConnectionLike[];
-  const connections = connectionRows.filter(
-    (connection) =>
-      isSupportedUsageConnection(connection) && (allowAgyCli || !isAgyAcpConnection(connection))
-  );
+  const connections = await listConnectionsForQuotaSync(allowAgyCli);
   const cacheEntries: PendingLimitsCacheEntry[] = [];
   const caches: Record<string, ProviderLimitsCacheEntry> = {};
   const errors: Record<string, string> = {};
