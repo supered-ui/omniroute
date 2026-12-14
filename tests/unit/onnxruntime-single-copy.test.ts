@@ -3,8 +3,9 @@
  * `onnxruntime-node` (and one `onnxruntime-common`).
  *
  * `@huggingface/transformers` pins `onnxruntime-node` to an EXACT version
- * (4.3.0 → "1.30.0"). Whenever the root range in package.json drifts off that
- * pin, npm nests a second copy under
+ * (4.3.2 → "1.30.0"), while the root project overrides it to 1.31.1. The
+ * override must still resolve to one hoisted copy; a version drift without the
+ * override nests a second copy under
  * `node_modules/@huggingface/transformers/node_modules/onnxruntime-node`.
  *
  * Two copies cannot coexist in one Node process: both ship a native
@@ -19,9 +20,9 @@
  * build at the Dockerfile's post-build standalone verification step, which
  * imports `@huggingface/transformers` and `onnxruntime-node` in one process.
  *
- * Keep the root range compatible with whatever `@huggingface/transformers`
- * pins — do not "fix" a future recurrence by copying the nested native
- * binaries into the bundle; the SONAME clash makes that impossible.
+ * Keep the root override and optionalDependency aligned — do not "fix" a
+ * future recurrence by copying the nested native binaries into the bundle;
+ * the SONAME clash makes that impossible.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -54,19 +55,23 @@ test("package-lock.json resolves exactly one copy of onnxruntime-node", () => {
   );
 });
 
-test("root onnxruntime-node matches the exact version @huggingface/transformers pins", () => {
-  const transformers = lockfile.packages["node_modules/@huggingface/transformers"];
-  assert.ok(transformers, "@huggingface/transformers must be present in the lockfile");
-
-  const pinned = transformers.dependencies?.["onnxruntime-node"];
-  assert.ok(pinned, "@huggingface/transformers must declare an onnxruntime-node dependency");
-
+test("root onnxruntime-node stays aligned with the package.json override and optional pin", () => {
+  const manifest = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
+    optionalDependencies?: Record<string, string>;
+    overrides?: Record<string, string>;
+  };
+  const optionalPin = manifest.optionalDependencies?.["onnxruntime-node"];
+  const overridePin = manifest.overrides?.["onnxruntime-node"];
+  assert.ok(optionalPin, "package.json must pin onnxruntime-node as an optionalDependency");
+  assert.equal(
+    overridePin,
+    optionalPin,
+    "the package.json override and optionalDependency must stay aligned"
+  );
   const resolved = lockfile.packages["node_modules/onnxruntime-node"]?.version;
   assert.equal(
     resolved,
-    pinned,
-    `the hoisted onnxruntime-node (${resolved}) must equal the version ` +
-      `@huggingface/transformers pins (${pinned}); otherwise npm nests a second, ` +
-      `ABI-incompatible native copy`
+    optionalPin,
+    `the hoisted onnxruntime-node (${resolved}) must equal the explicit root pin (${optionalPin})`
   );
 });
