@@ -93,7 +93,8 @@ const P = await import("../../src/shared/constants/providers.ts");
 // Radar v2 plan 09 W05 adds six API-key providers (345 → 351).
 // Radar v2 plan 09 W03 and W04 add four API-key providers (351 → 355).
 // Radar v2 plan 08 D1 adds five OCR providers in apikey/coverage-d1.ts (355 → 360).
-const APIKEY_PROVIDER_COUNT = 360;
+// bf16.ai extracts one API-key gateway into apikey/bf16.ts (360 → 361).
+const APIKEY_PROVIDER_COUNT = 361;
 
 test("barrel still exports every catalog + key helpers", () => {
   for (const name of [
@@ -127,6 +128,7 @@ test(`APIKEY_PROVIDERS merges the family files into ${APIKEY_PROVIDER_COUNT} ent
   const families: [string, string][] = [
     ["gateways", "APIKEY_PROVIDERS_GATEWAYS"],
     ["beatapi", "APIKEY_PROVIDERS_BEATAPI"],
+    ["bf16", "APIKEY_PROVIDERS_BF16"],
     ["empiriolabs", "APIKEY_PROVIDERS_EMPIRIOLABS"],
     ["frontier-labs", "APIKEY_PROVIDERS_FRONTIER"],
     ["inference-hosts", "APIKEY_PROVIDERS_INFERENCE"],
