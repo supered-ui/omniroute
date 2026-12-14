@@ -315,6 +315,7 @@ import {
   withApiKeyCodexServiceMode,
 } from "@/lib/providers/codexApiKeyServiceMode";
 import { applyCodexGlobalFastServiceTier } from "@/lib/providers/codexFastTier";
+import { agyConversationScope } from "../services/agyTransport.ts";
 import { buildUpstreamHeadersForExecute as buildUpstreamHeadersForExecuteFor } from "./chatCore/upstreamExecuteHeaders.ts";
 import {
   applyModelReasoningEffort,
@@ -2993,6 +2994,7 @@ async function handleChatCoreInner({
   const executeProviderRequestDeps = {
     cachePrincipalId,
     agentGoalPolicy,
+    agyConversationId: agyConversationScope(provider, apiKeyInfo?.id, antigravitySessionKey),
     assertManagedLeaseFence,
     buildUpstreamHeadersForExecute,
     clientRawRequest,
