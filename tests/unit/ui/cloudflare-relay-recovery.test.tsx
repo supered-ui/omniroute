@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import ProxyPoolTab from "@/app/(dashboard)/dashboard/settings/components/proxy/ProxyPoolTab";
 
@@ -12,6 +12,9 @@ const id = "selected-entry";
 let writes: Record<string, unknown>[];
 let deployed: Record<string, unknown>[];
 let host: string;
+let oldDeploy: Promise<Response> | undefined;
+let oldProbe: Promise<Response> | undefined;
+let calls: string[];
 let mode: "missing" | "rejected" | "unknown" | "pending";
 beforeEach(() => {
   vi.stubGlobal(
@@ -22,6 +25,9 @@ beforeEach(() => {
       disconnect() {}
     }
   );
+  oldDeploy = undefined;
+  oldProbe = undefined;
+  calls = [];
   writes = [];
   deployed = [];
   host = "custom.example";
@@ -30,6 +36,8 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input);
+      calls.push(url);
+      if (oldProbe && (url.endsWith("/test") || url.endsWith("/auto-test"))) return oldProbe;
       if (url === "/api/settings/proxies" && init.method === "PATCH") {
         const payload = JSON.parse(String(init.body));
         writes.push(payload);
@@ -69,6 +77,7 @@ beforeEach(() => {
         return Response.json({ error: { message: "Needs recovery" } }, { status: 409 });
       if (url.endsWith("/cloudflare-deploy")) {
         deployed.push(JSON.parse(String(init.body)));
+        if (oldDeploy) return oldDeploy;
         return Response.json({
           success: true,
           verified: true,
@@ -95,8 +104,8 @@ it("edits the selected endpoint without submitting masked private notes", async 
   render(<ProxyPoolTab />);
   await screen.findByText("Selected relay");
   fireEvent.click(action("edit")!);
-  const address = await screen.findByTestId("proxy-registry-host-input");
-  expect(document.querySelector("textarea")?.value).toBe("Operator text");
+  const address = await screen.findByLabelText("labelHost");
+  expect((screen.getByLabelText("labelNotes") as HTMLTextAreaElement).value).toBe("Operator text");
   fireEvent.change(address, { target: { value: "new.custom.example" } });
   fireEvent.submit(address.closest("form")!);
   await waitFor(() => expect(writes.length).toBe(1));
@@ -115,12 +124,11 @@ it.each(["missing", "rejected", "pending"] as const)(
     await waitFor(() => expect(action("repair")).toBeTruthy());
     fireEvent.click(action("repair")!);
     await screen.findByText("cloudflareRelayDeploy");
-    expect((document.getElementById("cloudflare-project-name") as HTMLInputElement).value).toBe(
-      "known-worker"
-    );
-    for (const field of ["cloudflare-account-id", "cloudflare-api-token"])
-      fireEvent.change(document.getElementById(field)!, { target: { value: "a".repeat(32) } });
-    const replace = document.getElementById("cloudflare-replace-auth");
+    expect(
+      (screen.getByLabelText("cloudflareRelayProjectNameLabel") as HTMLInputElement).value
+    ).toBe("known-worker");
+    fillDeployment();
+    const replace = screen.queryByLabelText("cloudflareReplaceAuth");
     if (state !== "pending") {
       expect(replace).toBeTruthy();
       fireEvent.click(replace!);
@@ -144,4 +152,70 @@ it("an unmarked rejection does not request a rotation", async () => {
   await screen.findByText(/Access failed/);
   expect(action("repair")).toBeFalsy();
   expect(deployed).toHaveLength(0);
+});
+
+function fillDeployment() {
+  for (const label of ["cloudflareRelayAccountIdLabel", "cloudflareRelayApiTokenLabel"]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "a".repeat(32) } });
+  }
+}
+
+it("a dismissed deployment cannot close a newer recovery dialog", async () => {
+  const pending = Promise.withResolvers<Response>();
+  oldDeploy = pending.promise;
+  render(<ProxyPoolTab />);
+  await screen.findByText("Selected relay");
+  fireEvent.click(action("repair")!);
+  await screen.findByText("cloudflareRelayDeploy");
+  fillDeployment();
+  fireEvent.click(screen.getByLabelText("cloudflareReplaceAuth"));
+  fireEvent.click(screen.getByText("cloudflareRelayDeploy"));
+  await waitFor(() => expect(deployed.length).toBe(1));
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByText("cloudflareRelayDeploying")).toBeNull());
+  fireEvent.click(action("repair")!);
+  const active = await screen.findByLabelText("cloudflareRelayProjectNameLabel");
+  await act(async () => {
+    pending.resolve(
+      Response.json({
+        success: true,
+        verified: true,
+        poolProxyId: id,
+        relayUrl: "https://custom.example",
+      })
+    );
+    await pending.promise;
+  });
+  expect(screen.queryByLabelText("cloudflareRelayProjectNameLabel")).toBe(active);
+});
+
+it.each(["single", "all"])("ignores a stale %s test after successful recovery", async (kind) => {
+  mode = "rejected";
+  const pending = Promise.withResolvers<Response>();
+  oldProbe = pending.promise;
+  render(<ProxyPoolTab />);
+  await screen.findByText("Selected relay");
+  const single = kind === "single";
+  fireEvent.click(single ? action("test")! : screen.getByText("testAll"));
+  const path = single ? "/api/settings/proxy/test" : "/api/settings/proxies/auto-test";
+  await waitFor(() => expect(calls).toContain(path));
+  fireEvent.click(action("relayRedeploy")!);
+  await screen.findByText("cloudflareRelayDeploy");
+  fillDeployment();
+  fireEvent.click(screen.getByLabelText("cloudflareReplaceAuth"));
+  fireEvent.click(screen.getByText("cloudflareRelayDeploy"));
+  await waitFor(() => expect(deployed.length).toBe(1));
+  await waitFor(() => expect(screen.queryByText("cloudflareRelayDeploy")).toBeNull());
+  oldProbe = undefined;
+  await act(async () => {
+    const result = { success: false, authStatus: "rejected", error: "Outdated probe response" };
+    pending.resolve(
+      Response.json(single ? result : { results: [{ ...result, proxyId: id, alive: false }] })
+    );
+    await pending.promise;
+  });
+  expect(document.body.textContent).not.toContain("Outdated probe response");
+  expect(action("repair")).toBeFalsy();
+  fireEvent.click(action("test")!);
+  await screen.findByText(/Access failed/);
 });

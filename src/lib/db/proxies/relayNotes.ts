@@ -38,6 +38,10 @@ export function usableRelayToken(value: unknown): value is string {
   );
 }
 
+export function hasEncryptedRelayCredential(notes: unknown): boolean {
+  return looksEncrypted(metadata(notes)?.relayAuthEnc);
+}
+
 export function relayCredential(notes: unknown): RelayCredential {
   const parsed = metadata(notes);
   if (!parsed) return { state: notes ? "invalid" : "missing" };
@@ -61,7 +65,7 @@ export function isRelayAuthMissing(notes: unknown, type: unknown) {
   return isRelayProxyType(type) && !extractRelayAuth(notes);
 }
 
-export type RelayRepairMode = "noop" | "redeploy" | null;
+type RelayRepairMode = "noop" | "redeploy" | null;
 export function relayRepairMode(notes: unknown, type: unknown): RelayRepairMode {
   if (!isRelayProxyType(type)) return null;
   return extractRelayAuth(notes) ? "noop" : "redeploy";
@@ -86,9 +90,16 @@ function containsCredential(notes: string) {
 
 // Public creation and import accept operator text only. Managed deployments
 // pass their private fields directly to the server-side registry functions.
-export function validatePublicProxyNotes(notes?: string | null) {
+function validatePublicProxyNotes(notes?: string | null) {
   if (notes && containsCredential(notes))
     invalid("Use the relay deployment dialog to configure credentials.");
+}
+
+// A JSON object typed by an operator is still text. Never interpret its
+// keys as server metadata or hide them on the next read.
+export function preparePublicProxyNotes({ type, notes }: Pick<ProxyPayload, "type" | "notes">) {
+  validatePublicProxyNotes(notes);
+  return isRelayProxyType(type) && metadata(notes) ? serialize({ userNotes: notes }) : notes;
 }
 
 // Managed deployers supply their own metadata. Validate each credential at
@@ -157,7 +168,11 @@ export function mergeProxyNotes(existing: ProxyRegistryRecord, changes: Partial<
     validatePublicProxyNotes(next);
     return next;
   }
-  if (next && masked(next)) return existing.notes;
+  return mergeRelayUserNotes(existing, next);
+}
+
+function mergeRelayUserNotes(existing: ProxyRegistryRecord, next: string | null) {
+  if (next && (masked(next) || next === publicProxyNotes(existing))) return existing.notes;
   const submitted = metadata(next);
   // Old clients send back the redacted object, even for a host-only PATCH.
   if (submitted && privateFields(submitted)) return existing.notes;

@@ -230,3 +230,28 @@ test("managed creation rejects a mask or malformed credential before insertion",
     await assert.rejects(create("cloudflare", "invalid-creation", { notes: bad }), { status: 400 });
   }
 });
+
+test("JSON-shaped operator text survives public creation, masked round trips and import", async () => {
+  const text = '{"ticket":1,"userNotes":"operator field"}';
+  const response = await registry.POST(
+    await makeManagementSessionRequest(url, {
+      method: "POST",
+      body: { name: "json", type: "cloudflare", host: "json.example", port: 443, notes: text },
+    })
+  );
+  assert.equal(response.status, 201);
+  const { id } = await response.json();
+  const initial = await list(id);
+  assert.equal(initial.relayInfo.userNotes, text);
+  assert.equal((await patch(id, { notes: initial.notes, region: "updated" })).status, 200);
+  assert.equal((await list(id)).relayInfo.userNotes, text);
+  const imported = await upsertProxy({
+    name: "import",
+    type: "deno",
+    host: "import.example",
+    port: 443,
+    notes: '{"ticket":1}',
+  });
+  assert.ok(imported.proxy);
+  assert.equal((await list(imported.proxy.id)).relayInfo.userNotes, '{"ticket":1}');
+});

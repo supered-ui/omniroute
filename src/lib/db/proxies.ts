@@ -7,7 +7,7 @@ import {
   isRelayProxyType,
   mergeProxyNotes,
   validateNewProxyNotes,
-  validatePublicProxyNotes,
+  preparePublicProxyNotes,
 } from "./proxies/relayNotes";
 import { parseProxyUrl } from "../../../open-sse/utils/executorProxy";
 import { backupDbFile } from "./backup";
@@ -433,8 +433,7 @@ export async function upsertProxy(
     return { proxy: updated, action: "updated" };
   }
 
-  validatePublicProxyNotes(payload.notes);
-  const created = await createProxy(payload);
+  const created = await createProxy({ ...payload, notes: preparePublicProxyNotes(payload) });
   return { proxy: created, action: "created" };
 }
 
@@ -840,6 +839,11 @@ export async function deleteProxyById(id: string, options?: { force?: boolean })
       // Keep account proxyId references unresolved so they cannot fall back to direct egress.
       db.prepare("DELETE FROM proxy_assignments WHERE proxy_id = ?").run(id);
     }
+    // Some SQLite connections run without foreign key cascades. Release
+    // the completed Worker identity in the same transaction as its proxy.
+    db.prepare("DELETE FROM proxy_relay_deployments WHERE proxy_id=? AND operation_id IS NULL").run(
+      id
+    );
     return db.prepare("DELETE FROM proxy_registry WHERE id = ?").run(id);
   })();
   backupDbFile("pre-write");

@@ -49,28 +49,32 @@ function cloudflareClient(input: DeployInput, signal: AbortSignal) {
 }
 
 type Client = ReturnType<typeof cloudflareClient>;
+async function verifyCustomDomain(api: Client, host: string, projectName: string) {
+  const query = new URLSearchParams({
+    hostname: host.toLowerCase(),
+    service: projectName,
+    environment: "production",
+  });
+  const domains = await api("/domains?" + query);
+  const matches =
+    Array.isArray(domains) &&
+    domains.length === 1 &&
+    domains[0]?.enabled === true &&
+    domains[0].hostname === host.toLowerCase() &&
+    domains[0].service === projectName &&
+    domains[0].environment === "production";
+  if (!matches)
+    throw new DeploymentError(
+      409,
+      "The selected custom domain is not an enabled domain for this production Worker."
+    );
+}
+
 async function verifyTarget(input: DeployInput, api: Client, script: string) {
   const { proxy, current } = inspectDeployment(input);
   const host = proxy?.host;
   if (host && !host.toLowerCase().endsWith(".workers.dev")) {
-    const query = new URLSearchParams({
-      hostname: host,
-      service: input.projectName,
-      environment: "production",
-    });
-    const domains = await api("/domains?" + query);
-    const matches =
-      Array.isArray(domains) &&
-      domains.length === 1 &&
-      domains[0].enabled === true &&
-      domains[0].hostname === host.toLowerCase() &&
-      domains[0].service === input.projectName &&
-      domains[0].environment === "production";
-    if (!matches)
-      throw new DeploymentError(
-        409,
-        "The selected custom domain is not an enabled domain for this production Worker."
-      );
+    await verifyCustomDomain(api, host, input.projectName);
     return { host, generation: current?.generation, enableDefault: false };
   }
   // Never overwrite an existing remote script during a new registration.
@@ -95,7 +99,7 @@ export async function deployCloudflareRelay(input: DeployInput, caller: AbortSig
   const api = cloudflareClient(input, signal);
   const script = "/scripts/" + input.projectName;
   let claim: ReturnType<typeof claimDeployment> | undefined;
-  let stage: "preflight" | "storage" | "upload" | "verify" | "promotion" = "preflight";
+  let stage: DeploymentStage = "preflight";
   try {
     log.debug("Checking selected Worker identity");
     const { host, generation, enableDefault } = await verifyTarget(input, api, script);
@@ -135,26 +139,42 @@ export async function deployCloudflareRelay(input: DeployInput, caller: AbortSig
     log.info({ operationId, proxyId: poolProxyId }, "Verified relay deployment");
     return { success: true as const, verified: true, relayUrl, poolProxyId };
   } catch (error) {
-    const operationId = claim?.operationId;
-    if (claim) {
-      try {
-        releaseDeployment(claim);
-      } catch {
-        log.error(
-          { operationId },
-          "Could not release relay deployment claim. It will expire automatically."
-        );
-      }
-    }
-    const storage = stage === "storage" || stage === "promotion";
-    const known = error instanceof DeploymentError || error instanceof RelayMetadataError;
-    const status = known ? error.status : signal.aborted ? 504 : storage ? 500 : 502;
-    const message = known
-      ? error.message
-      : storage
-        ? "The local deployment could not be saved. Check storage and retry."
-        : "The Worker operation did not complete. Check connectivity and retry.";
-    log.warn({ operationId, status, stage }, "Relay deployment did not complete");
-    return { success: false as const, status, message, operationId };
+    return deploymentFailure(error, claim, stage, signal.aborted);
   }
+}
+
+type DeploymentStage = "preflight" | "storage" | "upload" | "verify" | "promotion";
+
+function describeFailure(error: unknown, stage: DeploymentStage, aborted: boolean) {
+  const storage = stage === "storage" || stage === "promotion";
+  const known = error instanceof DeploymentError || error instanceof RelayMetadataError;
+  const status = known ? error.status : aborted ? 504 : storage ? 500 : 502;
+  const message = known
+    ? error.message
+    : storage
+      ? "The local deployment could not be saved. Check storage and retry."
+      : "The Worker operation did not complete. Check connectivity and retry.";
+  return { status, message };
+}
+
+function deploymentFailure(
+  error: unknown,
+  claim: ReturnType<typeof claimDeployment> | undefined,
+  stage: DeploymentStage,
+  aborted: boolean
+) {
+  const operationId = claim?.operationId;
+  if (claim) {
+    try {
+      releaseDeployment(claim);
+    } catch {
+      log.error(
+        { operationId },
+        "Could not release relay deployment claim. It will expire automatically."
+      );
+    }
+  }
+  const { status, message } = describeFailure(error, stage, aborted);
+  log.warn({ operationId, status, stage }, "Relay deployment did not complete");
+  return { success: false as const, status, message, operationId };
 }

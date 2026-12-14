@@ -28,7 +28,7 @@ export async function POST(request: Request) {
   }
 
   const result = await deployCloudflareRelay(validation.data, request.signal);
-  if (!result.success) {
+  if (result.success === false) {
     return createErrorResponse({
       status: result.status,
       message: result.message,

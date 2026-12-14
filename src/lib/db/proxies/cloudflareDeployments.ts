@@ -3,7 +3,14 @@ import { getDbInstance } from "../core";
 import { isEncryptionEnabled } from "../encryption";
 import { insertProxyRow } from "../proxies";
 import { mapProxyRow } from "./mappers";
-import { extractRelayAuth, protectedRelayAuth, relayCredential, withRelayAuth } from "./relayNotes";
+import type { ProxyRegistryRecord } from "./types";
+import {
+  extractRelayAuth,
+  hasEncryptedRelayCredential,
+  protectedRelayAuth,
+  relayCredential,
+  withRelayAuth,
+} from "./relayNotes";
 import { bumpProxyRegistryGeneration } from "./registryGeneration";
 
 export interface WorkerIdentity {
@@ -84,6 +91,50 @@ export function inspectDeployment(target: WorkerIdentity) {
   return { proxy, current };
 }
 
+function resumeCredential(pending: string) {
+  // A retry must use the original token, even if storage protection was
+  // enabled after the first attempt. Reject unreadable pending material.
+  const { value, state } = relayCredential(pending);
+  if (!value) {
+    throw new DeploymentError(
+      409,
+      "Restore the original storage key to resume the pending deployment."
+    );
+  }
+  return state === "plaintext" && isEncryptionEnabled() ? protectedRelayAuth(value) : pending;
+}
+
+function requireProtection(active: string | null | undefined, pending: string | null | undefined) {
+  if (
+    !isEncryptionEnabled() &&
+    (hasEncryptedRelayCredential(active) || hasEncryptedRelayCredential(pending))
+  ) {
+    throw new DeploymentError(
+      409,
+      "Restore the configured encryption key before recovering this relay."
+    );
+  }
+}
+
+function prepareCredential(
+  proxy: ProxyRegistryRecord | undefined,
+  saved: string | null | undefined,
+  replaceAuth: boolean
+) {
+  requireProtection(proxy?.notes, saved);
+  const active = extractRelayAuth(proxy?.notes);
+  if (!saved && proxy && !active && !replaceAuth) {
+    throw new DeploymentError(409, "Confirm credential replacement to recover the selected relay.");
+  }
+  const pending = saved
+    ? resumeCredential(saved)
+    : protectedRelayAuth(!replaceAuth && active ? active : randomBytes(24).toString("hex"));
+  const auth = extractRelayAuth(pending);
+  if (!auth) throw new DeploymentError(409, "Cannot read the pending relay credential.");
+  if (auth !== active) withRelayAuth(proxy?.notes ?? null, pending);
+  return { auth, pending };
+}
+
 export function claimDeployment(
   target: WorkerIdentity,
   host: string,
@@ -108,33 +159,7 @@ export function claimDeployment(
         "A registry entry already uses this Worker. Select it for recovery."
       );
     }
-    const active = relayCredential(proxy?.notes);
-    if (!current?.pending_auth && proxy && !active.value && !replaceAuth) {
-      throw new DeploymentError(
-        409,
-        "Confirm credential replacement to recover the selected relay."
-      );
-    }
-    if (active.state === "undecryptable" && !isEncryptionEnabled()) {
-      throw new DeploymentError(
-        409,
-        "Restore the configured encryption key before recovering this relay."
-      );
-    }
-    // A retry must use the exact previous operation even if its caller asks
-    // for another replacement. Never silently substitute an unreadable token.
-    const pending =
-      current?.pending_auth ??
-      protectedRelayAuth(
-        !replaceAuth && active.value ? active.value : randomBytes(24).toString("hex")
-      );
-    const auth = extractRelayAuth(pending);
-    if (!auth)
-      throw new DeploymentError(
-        409,
-        "Restore the original storage key to resume the pending deployment."
-      );
-    if (auth !== active.value) withRelayAuth(proxy?.notes ?? null, pending);
+    const { auth, pending } = prepareCredential(proxy, current?.pending_auth, replaceAuth);
     const operationId = current?.operation_id ?? randomUUID();
     const leaseId = randomUUID();
     // The route has a shorter hard deadline. A crash leaves the same pending

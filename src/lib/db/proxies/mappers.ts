@@ -4,7 +4,6 @@ export {
   isRelayProxyType,
   isRelayAuthMissing,
   relayRepairMode,
-  type RelayRepairMode,
 } from "./relayNotes";
 import { decodeUserinfo } from "@/shared/utils/decodeUserinfo";
 import type {

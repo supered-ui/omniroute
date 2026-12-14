@@ -495,3 +495,91 @@ test("the saved route reaches the actual uploaded Worker after recovering a dama
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "delivered");
 });
+
+test("a completed deployment is removed with its row even without foreign key cascades", async (t) => {
+  const { state, call, seed } = await fixture(t, "remove-completed");
+  const proxyId = await seed();
+  assert.equal((await call({ proxyId })).status, 200);
+  const db = getDbInstance();
+  const previous = db.pragma("foreign_keys", { simple: true });
+  db.pragma("foreign_keys=OFF");
+  try {
+    assert.equal(await deleteProxyById(proxyId), true);
+    const row = db.prepare("SELECT 1 FROM proxy_relay_deployments WHERE proxy_id=?").get(proxyId);
+    assert.ok(!row);
+    state.existing = false;
+    const fresh = await call();
+    assert.equal(fresh.status, 200);
+    assert.notEqual(fresh.body.poolProxyId, proxyId);
+  } finally {
+    db.pragma(previous ? "foreign_keys=ON" : "foreign_keys=OFF");
+  }
+});
+
+test("an unavailable storage key blocks remote writes for an encrypted record", async (t) => {
+  const { state, seed, call } = await fixture(t, "key-unavailable");
+  const proxyId = await seed();
+  const initial = (await get(proxyId))!.notes;
+  const key = process.env.STORAGE_ENCRYPTION_KEY!;
+  try {
+    delete process.env.STORAGE_ENCRYPTION_KEY;
+    assert.equal((await call({ proxyId, replaceAuth: true })).status, 409);
+    assert.equal(state.mutations, 0);
+    assert.equal((await get(proxyId))?.notes, initial);
+  } finally {
+    process.env.STORAGE_ENCRYPTION_KEY = key;
+  }
+});
+
+test(
+  "an endpoint change during upload leaves the verified credential pending for the new endpoint",
+  { timeout: 15000 },
+  async (t) => {
+    const { state, call, seed, defaultHost } = await fixture(t, "changed-host");
+    const proxyId = await seed();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    state.barrier = async () => {
+      started.resolve();
+      await finish.promise;
+    };
+    const first = call({ proxyId, replaceAuth: true });
+    await started.promise;
+    try {
+      await updateProxy(proxyId, { host: defaultHost });
+    } finally {
+      finish.resolve();
+    }
+    const changed = await first;
+    assert.equal(changed.status, 409);
+    assert.equal(changed.body.error.details.pending, true);
+    assert.equal(extractRelayAuth((await get(proxyId))?.notes), previous);
+    const retry = await call({ proxyId });
+    assert.equal(retry.status, 200);
+    assert.equal(retry.body.poolProxyId, proxyId);
+    assert.equal(retry.body.relayUrl, "https://" + defaultHost);
+    assert.equal(state.uploaded[0], state.uploaded[1]);
+    assert.equal(extractRelayAuth((await get(proxyId))?.notes), state.uploaded[0]);
+  }
+);
+
+test("resuming after enabling encryption protects the original pending value", async (t) => {
+  const { state, call, seed } = await fixture(t, "enable-encryption");
+  const proxyId = await seed(null);
+  const key = process.env.STORAGE_ENCRYPTION_KEY!;
+  state.upload = "uncertain";
+  try {
+    delete process.env.STORAGE_ENCRYPTION_KEY;
+    assert.equal((await call({ proxyId, replaceAuth: true })).status, 502);
+  } finally {
+    process.env.STORAGE_ENCRYPTION_KEY = key;
+  }
+  resetDbInstance();
+  state.upload = "ok";
+  assert.equal((await call({ proxyId })).status, 200);
+  assert.equal(state.uploaded[0], state.uploaded[1]);
+  const notes = (await get(proxyId))!.notes;
+  assert.ok(notes?.includes("enc:v1:"));
+  assert.ok(!notes.includes(state.uploaded[0]));
+  assert.equal(extractRelayAuth(notes), state.uploaded[0]);
+});
