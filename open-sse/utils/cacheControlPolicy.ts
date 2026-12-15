@@ -84,6 +84,7 @@ const DETERMINISTIC_STRATEGIES: Set<RoutingStrategyValue> = new Set(["priority",
  * Providers that support prompt caching
  */
 const CACHING_PROVIDERS = new Set([
+  "agy-acp",
   "claude",
   "anthropic",
   "zai",
@@ -312,7 +313,10 @@ export function isAntigravityGeminiCacheTarget(
   model?: string | null
 ): boolean {
   const providerId = provider?.toLowerCase();
-  return (providerId === "antigravity" || providerId === "agy") && hasGeminiModelSegment(model);
+  return (
+    (providerId === "antigravity" || providerId === "agy" || providerId === "agy-acp") &&
+    hasGeminiModelSegment(model)
+  );
 }
 
 /** Identify the Gemini lanes covered by the implicit cache setting. */
@@ -322,6 +326,10 @@ export function isImplicitGeminiCacheTarget(
   targetFormat?: string | null
 ): boolean {
   const providerId = provider?.toLowerCase();
+  if (providerId === "google-ai-ultra-hermes" || providerId === "gau") {
+    // The Interactions executor uses the OpenAI intermediate format, not generateContent.
+    return hasGeminiModelSegment(model);
+  }
   if (providerId === "gemini") {
     return hasGeminiModelSegment(model) || (!model && targetFormat?.toLowerCase() === "gemini");
   }
@@ -409,6 +417,8 @@ export function providerUsesAutomaticPrefixCaching(
   }
   if (!provider) return false;
   const providerId = provider.toLowerCase();
+  // ACP sessions reuse a stateful CLI transcript; rewriting earlier history invalidates hasPrefix.
+  if (providerId === "agy-acp") return true;
   if (isOpenCodeLane(providerId)) {
     // OpenCode uses implicit prefixes unless a marker passthrough format was selected.
     return (

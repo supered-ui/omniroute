@@ -21,6 +21,8 @@
 export const USAGE_SUPPORTED_PROVIDERS: readonly string[] = [
   "antigravity",
   "agy",
+  // Hermes google plugin 1.1.0 monthly allowance (v1alpha:getUsagePerUserQuota)
+  "google-ai-ultra-hermes",
   "kiro",
   "amazon-q",
   "github",
