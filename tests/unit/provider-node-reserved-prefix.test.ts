@@ -261,7 +261,8 @@ test("shared set size includes live REGISTRY and retired Designer + Felo + Qwen 
   // Plan 05 W20 adds five providers whose aliases match their IDs (559 → 564).
   // Plan 05 W22 adds six providers whose aliases match their IDs (564 → 570).
   // Plan 05 W23 adds five providers whose aliases match their IDs (570 → 575).
-  assert.equal(RESERVED_PREFIX_COUNT, 575);
+  // Atlara reserves its id "atlara" and alias "atl" (575 → 577).
+  assert.equal(RESERVED_PREFIX_COUNT, 577);
   for (const id of ["getnadir", "vispark-in", "zerogpu", "darkbloom", "clfaigateway"]) {
     assert.equal(RESERVED_PROVIDER_PREFIXES.has(id), true, id);
   }
@@ -279,6 +280,8 @@ test("shared set size includes live REGISTRY and retired Designer + Felo + Qwen 
     assert.equal(RESERVED_PROVIDER_PREFIXES.has(id), true, id);
   }
   assert.equal(RESERVED_PROVIDER_PREFIXES.has("scaledown"), true);
+  assert.equal(RESERVED_PROVIDER_PREFIXES.has("atlara"), true);
+  assert.equal(RESERVED_PROVIDER_PREFIXES.has("atl"), true);
   for (const id of ["bilibili-index-translate", "hanzo", "unisound", "infini-ai", "router9"]) {
     assert.equal(RESERVED_PROVIDER_PREFIXES.has(id), true, id);
   }
