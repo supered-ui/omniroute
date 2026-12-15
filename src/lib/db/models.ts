@@ -693,6 +693,14 @@ export async function replaceSyncedAvailableModelsForConnection(
   const normalizedModels = normalizeSyncedAvailableModels(models, providerId);
   const applied = withCodexConnectionWrite(connectionId, () => {
     persistCanonicalSyncedAvailableModels(key, normalizedModels, normalizeSyncedAvailableModels);
+    if (providerId === "google-ai-ultra-hermes" && connectionId && normalizedModels.length > 0) {
+      // The provider rename left this account's old discovery cache behind.
+      persistCanonicalSyncedAvailableModels(
+        `google-ai-ultra:${connectionId}`,
+        [],
+        normalizeSyncedAvailableModels
+      );
+    }
     // Catalog and sync timestamp belong to one operation/owner and commit together.
     if (connectionId) touchConnectionSyncedModelsAt(connectionId);
     return true;

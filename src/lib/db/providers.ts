@@ -57,6 +57,10 @@ import {
   notifyOnExpiredTransition,
   type ConnectionAuthFailureContext,
 } from "@/lib/webhooks/connectionAuthFailed";
+import {
+  googleAiUltraSignInUpdate,
+  matchGoogleAiUltraAccount,
+} from "@/lib/oauth/providers/googleAiUltra";
 
 import {
   withNullableMaxConcurrent,
@@ -525,6 +529,19 @@ export async function createProviderConnection(data: JsonRecord) {
 
   if (data.authType === "oauth" && data.provider === "chatgpt") {
     existing = findChatGptConnectionByRegistration(providerSpecificData);
+  } else if (data.authType === "oauth" && data.provider === "google-ai-ultra-hermes") {
+    const rows = db
+      .prepare("SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth'")
+      .all(data.provider) as JsonRecord[];
+    existing =
+      matchGoogleAiUltraAccount(
+        rows.map((row) => ({
+          row,
+          email: row.email,
+          providerSpecificData: parseProviderSpecificData(row.provider_specific_data),
+        })),
+        data
+      )?.row ?? null;
   } else if (data.authType === "oauth" && data.provider === "copilot-m365-web") {
     const candidates = db
       .prepare("SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth'")
@@ -694,6 +711,9 @@ export async function createProviderConnection(data: JsonRecord) {
     const rawExisting = toRecord(rowToCamel(existing));
     const decryptedExisting = decryptConnectionFields({ ...rawExisting });
     const merged: JsonRecord = { ...decryptedExisting, ...data, updatedAt: now };
+    if (data.provider === "google-ai-ultra-hermes" && data.authType === "oauth") {
+      Object.assign(merged, googleAiUltraSignInUpdate(decryptedExisting, data));
+    }
     merged.providerSpecificData = normalizeConnectionProviderSpecificData(
       toStringOrNull(merged.provider),
       merged.providerSpecificData,

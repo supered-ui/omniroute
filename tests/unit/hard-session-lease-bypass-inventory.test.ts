@@ -182,6 +182,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // token (the same shape as the family-cooldown persist above). It never picks a
     // connection for dispatch: the caller names the connection it already holds.
     "open-sse/services/sensenovaQuotaFetcher.ts": 1,
+    // Hermes reads only the named quota account, without selecting an inference target.
+    "open-sse/services/googleAiUltraQuotaFetcher.ts": 1,
     // #12864: on the first REQUEST_REJECTED refusal seen by this process the
     // streak seeder reads the row's lastErrorType/lastErrorAt so a crash loop
     // cannot reset the backoff count on every boot — a state read, not dispatch.

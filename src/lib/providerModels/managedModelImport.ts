@@ -11,6 +11,8 @@ import {
   type ModelCompatPatch,
   type SyncedAvailableModel,
 } from "@/lib/db/models";
+import { getModelCompatVisionOverride } from "@/lib/db/models/compat";
+import { getExactCustomModelVisionOverride } from "@/lib/db/models/customVisionOverride";
 import { getProviderConnections } from "@/lib/db/providers";
 import {
   syncManagedAvailableModelAliases,
@@ -34,6 +36,9 @@ import { isSelfHostedChatProvider } from "@/shared/constants/providers";
 import type { VertexModelMetadataProvenance } from "@/lib/providerModels/vertexModelMetadata";
 
 type JsonRecord = Record<string, unknown>;
+
+// Hermes uses a registry, not an account's live catalog. Its manual overlays remain user-owned.
+const LIVE_CATALOG_PROVIDERS = new Set(["agy", "agy-acp", "antigravity"]);
 
 export type ManagedModelImportMode = "merge" | "sync";
 
@@ -342,9 +347,6 @@ export async function importManagedModels({
           .map(normalizeImportedNonChatModel)
       : [];
 
-  // Ultra's tokens only answer the fixed Hermes list — anything else 400s
-  // ("not supported for per-user quota requests") — so a row the catalog no
-  // longer contains is stale even when it was added manually.
   const discoveryIds = new Set([
     ...importedIds,
     ...nonChatImports.map((model) => String(model.id)),
@@ -352,6 +354,7 @@ export async function importManagedModels({
 
   const nextModelsMap = new Map<string, JsonRecord>();
   const removedCustomModels: JsonRecord[] = [];
+  const adoptedVision = new Map<string, boolean>();
   const selfHosted = isSelfHostedChatProvider(providerId);
 
   for (const model of previousModels) {
@@ -368,15 +371,33 @@ export async function importManagedModels({
     // next sync cycle. Rows stored with the synthetic ["chat"] default are still
     // replaced as before.
     const replacedBySync = selfHosted || !declaresOnlyNonChatEndpoints(model.supportedEndpoints);
-    const staleUltraRow =
+    const source = normalizeManagedSource(model.source);
+    const restoreHermesOverlay =
       providerId === "google-ai-ultra-hermes" &&
-      discoveredModels.length > 0 &&
-      !discoveryIds.has(modelId);
-    if ((isImportedSource(model.source) && replacedBySync) || staleUltraRow) {
+      source === "imported" &&
+      discoveryIds.has(modelId) &&
+      model.endpointCapabilitySource === "operator";
+    if (source === "imported" && replacedBySync && !restoreHermesOverlay) {
       removedCustomModels.push(model);
       continue;
     }
-    nextModelsMap.set(modelId, model);
+    // Live catalogs adopt same-id manual rows, then retire them on the next sync.
+    const adopted =
+      LIVE_CATALOG_PROVIDERS.has(providerId) && discoveryIds.has(modelId) && source !== "imported";
+    if (!adopted && !restoreHermesOverlay) {
+      nextModelsMap.set(modelId, model);
+      continue;
+    }
+    const next: JsonRecord = { ...model, source: adopted ? "imported" : "manual" };
+    if (typeof model.supportsVision === "boolean") {
+      const saved = getModelCompatVisionOverride(providerId, [modelId]);
+      // Endpoint edits alone don't prove that an imported vision flag was set manually.
+      if (source === "manual" && saved === null) adoptedVision.set(modelId, model.supportsVision);
+      // Omission keeps the latest DB value. Clear a stale flag that would mask a newer choice.
+      if (saved !== null && saved !== model.supportsVision) next.supportsVision = null;
+      else delete next.supportsVision;
+    }
+    nextModelsMap.set(modelId, next);
   }
   for (const model of nonChatImports) {
     const modelId = getModelId(model);
@@ -411,6 +432,15 @@ export async function importManagedModels({
     }>,
     { allowEmpty: true }
   )) as JsonRecord[];
+  // Recheck both layers after the custom write in case a PUT changed the choice.
+  for (const [modelId, supportsVision] of adoptedVision) {
+    if (
+      getExactCustomModelVisionOverride(providerId, modelId) === supportsVision &&
+      getModelCompatVisionOverride(providerId, [modelId]) === null
+    ) {
+      mergeModelCompatOverride(providerId, modelId, { supportsVision });
+    }
+  }
   preserveRemovedCustomModelCompat(providerId, removedCustomModels);
 
   let syncedAvailableModels: SyncedAvailableModel[] = previousSyncedAvailableModels;

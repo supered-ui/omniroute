@@ -40,6 +40,8 @@ interface KeyValueRow {
 
 export interface ProviderLimitsCacheEntry {
   quotas: JsonRecord | null;
+  quotaProvider?: string;
+  quotasComplete?: true;
   modelQuotas?: JsonRecord;
   plan: unknown;
   message: string | null;
@@ -146,6 +148,8 @@ function normalizeCacheEntry(value: unknown): ProviderLimitsCacheEntry | null {
 
   return {
     quotas: toRecord(record.quotas),
+    ...(typeof record.quotaProvider === "string" ? { quotaProvider: record.quotaProvider } : {}),
+    ...(record.quotasComplete === true ? { quotasComplete: true } : {}),
     ...normalizeOptionalCacheFields(record),
     plan: record.plan ?? null,
     message: typeof record.message === "string" ? record.message : null,
@@ -273,7 +277,12 @@ function storeObservedCache(
   identity?: AppServerCacheIdentity
 ) {
   const previous = readStoredObservation(db, connectionId);
-  if (previous && (isAppServerCache(entry) || isAppServerCache(previous.entry))) {
+  if (
+    previous &&
+    ((entry.quotaProvider && entry.quotaProvider === previous.entry.quotaProvider) ||
+      isAppServerCache(entry) ||
+      isAppServerCache(previous.entry))
+  ) {
     if (observedMoreRecently(previous.entry, entry)) return previous.entry;
     if (previous.entry.resetCreditRedemptionPending) {
       const resolved = resolvePendingCacheObservation(previous, entry, identity);
@@ -425,7 +434,10 @@ export function setProviderLimitsCacheBatch(
           ? { daemonBinding: item.appServerBinding, accountKey: item.appServerAccountKey }
           : undefined
       );
-      if (published && (isAppServerCache(stored) || isAppServerCache(item.entry))) {
+      if (
+        published &&
+        (item.entry.quotaProvider || isAppServerCache(stored) || isAppServerCache(item.entry))
+      ) {
         published[item.connectionId] = stored;
       }
     }

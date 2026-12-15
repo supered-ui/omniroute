@@ -6,6 +6,7 @@ import path from "node:path";
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-managed-model-import-"));
 process.env.DATA_DIR = TEST_DATA_DIR;
+process.env.DISABLE_SQLITE_AUTO_BACKUP = "true";
 
 const core = await import("../../src/lib/db/core.ts");
 const modelsDb = await import("../../src/lib/db/models.ts");
@@ -406,16 +407,64 @@ test("#11824: syncing account A's model catalog must not route account B's gemin
   assert.equal(mitmMappings["gemini-3.7-flash-high"], "antigravity/gemini-3.7-flash-tiered");
 });
 
-test("ultra import prunes manual rows the Hermes catalog no longer lists", async () => {
+test("Hermes sync drops imported vision flags but keeps operator-owned rows", async () => {
+  const providerId = "google-ai-ultra-hermes";
+  const connection = await providersDb.createProviderConnection({
+    provider: providerId,
+    name: "Hermes vision",
+    authType: "oauth",
+    isActive: true,
+  });
+  const imported = { id: "gemini-4-carbon", source: "imported", supportsVision: false };
+  const manual = { ...imported, id: "gemini-4-hydrogen", source: "manual" };
+  const operator = { ...imported, id: "gemini-4-neon", endpointCapabilitySource: "operator" };
+  const edited = { ...operator, id: "gemini-3.5-flash-lite", supportsVision: true };
+  const rows = [imported, manual, operator, edited];
+  await modelsDb.replaceCustomModels(providerId, rows);
+  modelsDb.mergeModelCompatOverride(providerId, edited.id, { supportsVision: false });
+
+  await importManagedModels({
+    providerId,
+    connectionId: String(connection.id),
+    mode: "sync",
+    fetchedModels: rows.map(({ id }) => ({ id, name: id, supportsVision: true })),
+  });
+
+  assert.equal(modelsDb.getSyncedAvailableModelVision(providerId, imported.id), true);
+  assert.equal(modelsDb.getCustomModelVisionOverride(providerId, imported.id), null);
+  const compat = modelsDb.getModelCompatOverrides(providerId).find((row) => row.id === imported.id);
+  assert.equal(compat?.supportsVision, undefined);
+  for (const { id } of [manual, operator]) {
+    assert.equal(modelsDb.getCustomModelVisionOverride(providerId, id), false);
+  }
+  const { getResolvedModelCapabilities } = await import("../../src/lib/modelCapabilities.ts");
+  const target = { provider: providerId, model: edited.id };
+  assert.equal(getResolvedModelCapabilities(target).supportsVision, false);
+  const retained = (await modelsDb.getCustomModels(providerId)).find(
+    (row: { id: string }) => row.id === edited.id
+  );
+  assert.equal(retained?.endpointCapabilitySource, "operator");
+});
+
+test("Hermes import keeps manual models and overrides separate from the managed catalog", async () => {
   const connection = await providersDb.createProviderConnection({
     provider: "google-ai-ultra-hermes",
     name: "ultra-prune",
     authType: "oauth",
     isActive: true,
   });
+  const oldRows = [{ id: "legacy", name: "Legacy" }];
+  await modelsDb.replaceSyncedAvailableModelsForConnection(
+    "google-ai-ultra",
+    connection.id,
+    oldRows
+  );
+  await modelsDb.replaceSyncedAvailableModelsForConnection("google-ai-ultra", "other", oldRows);
   await modelsDb.replaceCustomModels("google-ai-ultra-hermes", [
-    { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", source: "manual", supportsVision: true },
-    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", source: "manual", supportsVision: true },
+    { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", source: "manual" },
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", source: "manual" },
+    { id: "gemini-4-carbon", name: "gemini-4-carbon", source: "imported" },
+    { id: "obsolete", name: "obsolete", source: "imported" },
   ]);
 
   await importManagedModels({
@@ -428,8 +477,28 @@ test("ultra import prunes manual rows the Hermes catalog no longer lists", async
     ],
   });
 
-  const stored = (await modelsDb.getCustomModels("google-ai-ultra-hermes")) as { id: string }[];
-  const ids = stored.map((model) => model.id);
-  assert.ok(ids.includes("gemini-4-hydrogen"), "a catalog row survives");
-  assert.ok(!ids.includes("gemini-2.5-pro"), "a row the provider cannot serve is pruned");
+  const stored = (await modelsDb.getCustomModels("google-ai-ultra-hermes")) as {
+    id: string;
+    source?: string;
+  }[];
+  assert.deepEqual(
+    stored.map(({ id, source }) => [id, source]),
+    [
+      ["gemini-2.5-pro", "manual"],
+      ["gemini-4-hydrogen", "manual"],
+    ]
+  );
+  const synced = await modelsDb.getSyncedAvailableModelsForConnection(
+    "google-ai-ultra-hermes",
+    connection.id
+  );
+  assert.deepEqual(synced.map(({ id }) => id).sort(), ["gemini-4-carbon", "gemini-4-hydrogen"]);
+  assert.deepEqual(
+    await modelsDb.getSyncedAvailableModelsForConnection("google-ai-ultra", connection.id),
+    []
+  );
+  assert.equal(
+    (await modelsDb.getSyncedAvailableModelsForConnection("google-ai-ultra", "other"))[0]?.id,
+    "legacy"
+  );
 });

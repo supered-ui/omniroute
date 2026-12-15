@@ -4,6 +4,7 @@
  * exclude retired static/imported rows while preserving operator-owned models.
  */
 
+import { googleAiUltraProvider } from "@omniroute/open-sse/config/providers/registry/google-ai-ultra-hermes/index.ts";
 import { appendSyncedEffortVariants } from "@omniroute/open-sse/utils/syncedEffortVariants";
 import { ensureCursorAutoCatalogEntry } from "@/lib/providerModels/cursorAutoCatalog";
 import { mergeModelsWithCustomPrecedence } from "@/lib/providers/modelMetadataPrecedence";
@@ -57,9 +58,39 @@ function dedupeById(models: ProviderListingModel[]): ProviderListingModel[] {
   return Array.from(deduped.values());
 }
 
+export function customModelsForDisplay<T extends { id?: string; source?: string }>(
+  providerId: string,
+  rows: T[],
+  syncedIds: readonly string[]
+): T[] {
+  if (providerId !== googleAiUltraProvider.id) return rows;
+  const standard = new Set([...googleAiUltraProvider.models.map(({ id }) => id), ...syncedIds]);
+  return rows.filter(
+    (row) => row.id && !standard.has(row.id) && !isDiscoveryImportedCustomSource(row.source)
+  );
+}
+
+function mergeHermesCatalog(input: MergeProviderModelListingInput): ProviderListingModel[] {
+  // Hermes discovery is the registry. A stale synced list must not hide a catalog model.
+  const synced = new Map(input.syncedModels.map((model) => [model.id, model]));
+  const overlays = new Map(input.customModels.map((model) => [model.id, model]));
+  const catalog = input.registryModels.length ? input.registryModels : googleAiUltraProvider.models;
+  return catalog.map((model) => {
+    const override = overlays.get(model.id);
+    return {
+      ...model,
+      ...synced.get(model.id),
+      ...override,
+      name: override?.name && override.name !== model.id ? override.name : model.name || model.id,
+      source: "system",
+    };
+  });
+}
+
 export function mergeProviderModelListing(
   input: MergeProviderModelListingInput
 ): ProviderListingModel[] {
+  if (input.providerId === googleAiUltraProvider.id) return mergeHermesCatalog(input);
   const curated =
     input.usesCuratedModelsOnly === true || providerUsesCuratedModelsOnly(input.providerId);
   const synced = curated ? [] : input.syncedModels.filter((m) => m?.id);
