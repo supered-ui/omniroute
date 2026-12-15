@@ -61,7 +61,7 @@ x-common: &common
     - OMNIROUTE_CODEX_APPSERVER_WS=${OMNIROUTE_CODEX_APPSERVER_WS:-ws://codex-app-server:1456}
     - OMNIROUTE_CODEX_APPSERVER_WS_TOKEN_FILE=${OMNIROUTE_CODEX_APPSERVER_WS_TOKEN_FILE:-/run/codex-appserver/token}
   volumes:
-    - ./data:/app/data
+    - omniroute-data:/app/data
     # Shared capability token + codex auth for the app-server WS. Only meaningful
     # when the codex-app-server profile is active. The token dir carries the WS
     # capability token; the codex home is where the dashboard "Apply auth" writes
@@ -211,7 +211,7 @@ services:
       - "${APP_BIND_HOST:-127.0.0.1}:${API_PORT:-20129}:${API_PORT:-20129}"
       - "${APP_BIND_HOST:-127.0.0.1}:${LIVE_WS_PORT:-20132}:${LIVE_WS_PORT:-20132}"
     volumes:
-      - ./data:/app/data
+      - omniroute-data:/app/data
       # SECURITY: mounting the host Docker socket gives this container full
       # control over the host Docker daemon — it can create/list/stop/rm any
       # container the host runs. It is here so the in-container auto-updater
@@ -257,7 +257,7 @@ services:
       # - CLI_CLINE_BIN=cline
       # - CLI_CONTINUE_BIN=cn
     volumes:
-      - ./data:/app/data
+      - omniroute-data:/app/data
       # ── Host binary mounts (read-only) ──
       # Adjust paths below to match YOUR host system.
       - ~/.local/bin:/host-local/bin:ro
@@ -449,3 +449,6 @@ volumes:
     name: omniroute-codex-appserver-token
   codex-appserver-home:
     name: omniroute-codex-appserver-home
+
+  omniroute-data:
+    name: omniroute-data
