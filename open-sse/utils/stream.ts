@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { translateResponse, initState } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
 import { appendRequestLog } from "@/lib/usageDb";
-import { mergeUsageEvidence } from "./usageEvidence.ts";
+import { carryChatToClaudeEvidence, mergeUsageEvidence } from "./usageEvidence.ts";
 import { mergeResponsesUsage, mergeUsageSnapshot } from "./streamUsageMerge.ts";
 import {
   resolveStreamAccountingUsage,
@@ -21,6 +21,8 @@ import { resolveTrailingUsageSummary } from "./passthroughTrailingUsage.ts";
 import { createUsageGuard } from "./streamUsageGuard.ts";
 import { createByteLengthQueueStrategies } from "./byteQueueStrategy.ts";
 import { initTranslateStreamState } from "./streamTranslateState.ts";
+import { createChatToClaudeReceipt } from "./chatToClaudeReceipt.ts";
+import { projectChatToClaudeUsage } from "../translator/helpers/chatToClaudeUsage.ts";
 import { createNativeClaudeUsageTracker } from "./nativeClaudeUsage.ts";
 import { isAgyPromptUsage } from "./agyPromptUsage.ts";
 import {
@@ -1138,6 +1140,7 @@ export function createSSEStream(options: StreamOptions = {}) {
       accumulateGenericText(parsed, responsesEventType, state);
     return claudeDelta.hasText;
   };
+  const chatReceipt = state && createChatToClaudeReceipt(targetFormat, sourceFormat, provider);
   const nativeClaudeUsage = createNativeClaudeUsageTracker(body);
   const nativeContent = createGeneratedContentTracker();
   const observedContentLength = () => nativeContent.getLength();
@@ -1154,11 +1157,11 @@ export function createSSEStream(options: StreamOptions = {}) {
     nativeClaudeUsage.observe(payload);
     nativeContent.observe(payload);
     providerPayloadCollector.push(payload);
+    chatReceipt?.observe(asRecord(payload).usage, body, usageGuard.basis);
   };
-  // Accounting uses native receipt evidence rather than a client projection.
   const getAccountingUsage = (): UsageLike | null =>
     resolveStreamAccountingUsage({
-      usage: state?.usage ?? usage,
+      usage: chatReceipt?.getUsage() ?? state?.usage ?? usage,
       native: nativeContent.hasObserved(),
       nativeUsage: nativeClaudeUsage.getUsage(observedContentLength()),
       body,
@@ -1166,8 +1169,16 @@ export function createSSEStream(options: StreamOptions = {}) {
       format:
         mode === STREAM_MODE.PASSTHROUGH ? clientResponseFormat || FORMATS.OPENAI : targetFormat,
     });
-  const getClientUsage = () =>
-    projectStreamingClientUsage(getAccountingUsage(), targetFormat, sourceFormat);
+  const getClientUsage = () => {
+    const accounting = getAccountingUsage();
+    if (chatReceipt && chatReceipt.getUsage() && accounting && !nativeContent.hasObserved()) {
+      return carryChatToClaudeEvidence(
+        accounting,
+        projectChatToClaudeUsage(chatReceipt.forClient(accounting))
+      );
+    }
+    return projectStreamingClientUsage(accounting, targetFormat, sourceFormat);
+  };
   // One usage basis per stream, so per-chunk usage does not redo the body work (#20086).
   const usageGuard = createUsageGuard(body, clientResponseFormat, () => usage, getAccountingUsage);
   // Passthrough: accumulate content and reasoning separately for call log response body
@@ -3823,7 +3834,6 @@ export function createSSEStream(options: StreamOptions = {}) {
           }
 
           // Finalize accounting fields independently; input alone cannot validate output.
-          // Estimate usage if provider didn't return valid usage (for translate mode)
           state.usage = getAccountingUsage();
 
           // Send [DONE] (only if not already sent during transform)
@@ -3834,7 +3844,9 @@ export function createSSEStream(options: StreamOptions = {}) {
               const usageOnlyChunk = buildUsageOnlyChunk(
                 (state as unknown as Record<string, unknown>)?.chatId,
                 model,
-                timing.withTps(filterUsageForFormat(state.usage, sourceFormat))
+                timing.withTps(
+                  filterUsageForFormat(chatReceipt ? getClientUsage() : state.usage, sourceFormat)
+                )
               );
               const usageOutput = `data: ${JSON.stringify(usageOnlyChunk)}\n\n`;
               reqLogger?.appendConvertedChunk?.(usageOutput);

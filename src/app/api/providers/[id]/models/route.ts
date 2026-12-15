@@ -29,6 +29,7 @@ import {
 import { mergeModelsWithCustomPrecedence } from "@/lib/providers/modelMetadataPrecedence";
 import { addModelsSuffix } from "@/lib/providers/validation/urlHelpers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
+import { expectedAgyHome, StaleAgyHomeError } from "@/lib/db/providers/agyAccountHome";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { resolveProxyForConnection } from "@/lib/db/settings";
 import {
@@ -69,6 +70,10 @@ import {
 } from "@omniroute/open-sse/services/githubCopilotModels.ts";
 import { fetchKiroAvailableModels } from "@omniroute/open-sse/services/kiroModels.ts";
 import { readAgyCliModels, toDiscoveryModels } from "@omniroute/open-sse/services/agyCliModels.ts";
+import {
+  AGY_SIGN_IN_REQUIRED,
+  requiresAgySignIn,
+} from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { isAgyAcpConnection } from "@omniroute/open-sse/services/agyTransport.ts";
 import { resolveClineModels } from "@omniroute/open-sse/services/clinepassModels.ts";
 import {
@@ -418,7 +423,9 @@ export async function GET(
     let providerSyncedModels: ReturnType<typeof toDiscoveryCatalogModel>[] | null = null;
     try {
       const allSynced =
-        usesCuratedModelsOnly || isDotHoosh ? [] : await getSyncedAvailableModels(provider);
+        usesCuratedModelsOnly || isDotHoosh || provider === "agy-acp"
+          ? []
+          : await getSyncedAvailableModels(provider);
       const selectableSynced = filterModelsForRoute(provider, allSynced, chatOnly);
       if (selectableSynced.length > 0) {
         providerSyncedModels = selectableSynced.map((model) => toDiscoveryCatalogModel(model));
@@ -565,7 +572,8 @@ export async function GET(
       const discoveredModels = await persistNonEmptyDiscoveredModels(
         provider,
         connectionId,
-        models
+        models,
+        expectedAgyHome(connection)
       );
       if (discoveredModels.length > 0) {
         // #6976 — merge curated embedding/rerank specialty entries (e.g.
@@ -1904,6 +1912,19 @@ export async function GET(
     }
 
     if (provider === "antigravity" || provider === "agy" || provider === "agy-acp") {
+      if (provider === "agy-acp" && requiresAgySignIn(connection)) {
+        const local =
+          request.headers.get(AUTHZ_HEADER_PEER_LOCALITY) === "loopback" &&
+          !isModelSyncLocalSpawnDenied(request);
+        const reason = local
+          ? AGY_SIGN_IN_REQUIRED
+          : "agy model discovery requires a local request";
+        return (
+          buildLocalCatalogResponse(reason, false, {
+            failure: { code: local ? "AGY_ACP_CLI_SIGNED_OUT" : "LOCALITY_REFUSED" },
+          }) ?? errorResponse(local ? 409 : 403, reason)
+        );
+      }
       const cachedResponse = maybeReturnCachedDiscovery();
       if (cachedResponse) return cachedResponse;
 
@@ -1932,11 +1953,17 @@ export async function GET(
         const cliModels = await readAgyCliModels({
           connectionId,
           provider,
+          authType: typeof connection.authType === "string" ? connection.authType : undefined,
           providerSpecificData: connection.providerSpecificData,
           forceRefresh: refresh,
         });
         if (cliModels.models.length > 0) {
-          return buildApiDiscoveryResponse(toDiscoveryModels(cliModels.models));
+          return await buildApiDiscoveryResponse(
+            toDiscoveryModels(cliModels.models, staticModels),
+            cliModels.nativeUnavailable
+              ? "Native Orchestrator availability was not verified for this ACP connection."
+              : undefined
+          );
         }
         return buildResponse({
           provider,
@@ -2831,6 +2858,7 @@ export async function GET(
 
     return buildApiDiscoveryResponse(allModels);
   } catch (error) {
+    if (error instanceof StaleAgyHomeError) return errorResponse(409, sanitizeErrorMessage(error));
     if (error instanceof StaleCodexOperationError) {
       return errorResponse(409, error.message);
     }

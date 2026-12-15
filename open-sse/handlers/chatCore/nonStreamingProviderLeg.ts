@@ -1,3 +1,4 @@
+import { processingRequest } from "./providerRequestRegistration.ts";
 import { acceptModelAvailabilityResponse } from "../../services/modelAvailabilityEvidence.ts";
 import type {
   HttpAttemptSelection,
@@ -351,11 +352,12 @@ function finishOk(
     params.transformedBody,
     restoreClaudeNames
   );
-  sanitizeUsagePayloadForRequest(
-    body,
-    params.transformedBody || params.requestBody,
-    params.responsePayloadFormat
+  const requestBody = processingRequest(
+    params.provider,
+    params.requestBody,
+    input.translatedBody ?? input.sourceBody
   );
+  sanitizeUsagePayloadForRequest(body, requestBody, params.responsePayloadFormat);
   // Full provider usage, read BEFORE translateNonStreamingClientResponse rewrites the
   // body for the client (applyClientUsageBuffer folds in the #8331 context buffer and
   // can swap in an estimate). Billing needs this object, not the token-only summary:
@@ -369,7 +371,7 @@ function finishOk(
     sourceFormat: params.sourceFormat,
     provider: params.provider,
     model: params.model,
-    requestBody: params.requestBody,
+    requestBody,
     clientRequestBody: input.sourceBody ?? null,
     signatureNamespace: scopeGeminiThoughtSignatureNamespace(params.connectionId, params.model),
     historyMessages:

@@ -1,8 +1,6 @@
 import { extractXmlInvokeBlocks } from "../helpers/xmlToolCalls.ts";
 import { register } from "../registry.ts";
-import { mergeCacheCreationFields, readCacheWriteUsage } from "../../utils/cacheWriteUsage.ts";
-import { isTopLevelCacheWriteOnly } from "../../utils/pickCacheCreationTokens.ts";
-import { readChatCacheReadCounter } from "../helpers/chatCacheRead.ts";
+import { projectChatToClaudeUsage } from "../helpers/chatToClaudeUsage.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
 import {
@@ -330,82 +328,6 @@ function flushTruncatedClaudeStream(state) {
   return results;
 }
 
-// First numeric value among `candidates`, else 0. Used to read usage fields
-// that upstreams report under either Chat Completions or Responses naming.
-function firstNumber(...candidates: unknown[]): number {
-  for (const value of candidates) {
-    if (typeof value === "number") return value;
-  }
-  return 0;
-}
-
-// Normalize an upstream usage block to prompt/output/cache counters, accepting
-// both OpenAI chat-completions naming (prompt_tokens / completion_tokens /
-// prompt_tokens_details) and Responses naming (input_tokens / output_tokens /
-// input_tokens_details): several OpenAI-compatible upstreams report the latter,
-// and the rest of the pipeline (stream.ts usage aggregation, usageTracking.ts,
-// openai-responses.ts) already reads both.
-function readUsageCounters(usage) {
-  const promptDetails = usage.prompt_tokens_details;
-  const inputDetails = usage.input_tokens_details;
-  return {
-    promptTokens: firstNumber(usage.prompt_tokens, usage.input_tokens),
-    outputTokens: firstNumber(usage.completion_tokens, usage.output_tokens),
-    reportedCacheReadTokens: readChatCacheReadCounter(usage),
-    cacheCreateTokens: isTopLevelCacheWriteOnly(usage) ? null : readCacheWriteUsage(usage).total,
-    writeInPrompt:
-      (promptDetails?.cache_creation_in_prompt ?? inputDetails?.cache_creation_in_prompt) !== false,
-    reasoningTokens: firstNumber(
-      usage.completion_tokens_details?.reasoning_tokens ??
-        usage.output_tokens_details?.reasoning_tokens ??
-        usage.reasoning_tokens
-    ),
-  };
-}
-
-// Harvest the upstream usage block from any chunk, including trailing
-// usage-only chunks that carry `choices: []` (#11817).
-function trackUsageFromChunk(chunk, state) {
-  if (!chunk.usage || typeof chunk.usage !== "object") return;
-  const {
-    promptTokens,
-    outputTokens,
-    reportedCacheReadTokens,
-    cacheCreateTokens,
-    writeInPrompt,
-    reasoningTokens,
-  } = readUsageCounters(chunk.usage);
-
-  // #2215 reports cache creation outside prompt_tokens.
-  const inputTokens = Math.max(
-    0,
-    promptTokens - (reportedCacheReadTokens ?? 0) - (writeInPrompt ? (cacheCreateTokens ?? 0) : 0)
-  );
-
-  state.usage = {
-    ...mergeCacheCreationFields(state.usage, chunk.usage),
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-  };
-
-  // A reported zero is evidence of no cached input, not an unknown count.
-  if (reportedCacheReadTokens !== undefined) {
-    state.usage.cache_read_input_tokens = reportedCacheReadTokens;
-  }
-
-  // Add cache_creation_input_tokens if present
-  if (cacheCreateTokens !== null) {
-    state.usage.cache_creation_input_tokens = cacheCreateTokens;
-  }
-
-  // Reasoning is already included in output_tokens — never add it on top. Keep the
-  // count on the shared state so streaming usage accounting (tokens_reasoning) does
-  // not lose it on this pivot; message_delta strips it from the client payload.
-  if (reasoningTokens > 0) {
-    state.usage.reasoning_tokens = reasoningTokens;
-  }
-}
-
 // Client-facing Claude usage: the accounting-only reasoning_tokens is not part of
 // the Anthropic usage shape.
 function toClaudeClientUsage(usage) {
@@ -467,7 +389,7 @@ export function openaiToClaudeResponse(chunk, state) {
   // (pendingClaudeFinishChoice) holds the terminal emission open until either
   // real usage has arrived or a genuine flush forces it, so the message_delta
   // actually sent to the client carries the correct numbers (#11817 follow-up).
-  if (chunk) trackUsageFromChunk(chunk, state);
+  if (hasChunkUsage) state.usage = projectChatToClaudeUsage(chunkUsage, state.usage);
 
   const chunkChoice = chunk?.choices?.[0];
   const flushingPendingFinish = !chunkChoice && Boolean(state.pendingClaudeFinishChoice);

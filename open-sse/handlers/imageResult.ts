@@ -44,6 +44,7 @@ export function saveImageErrorResult({
   startTime,
   error,
   requestBody = null,
+  metadataError,
   path = "/v1/images/generations",
   // #8307: opt-in signal for executeImageWithCredentialFallback — set by a
   // provider handler when the failure is account/session-specific (expired
@@ -59,19 +60,24 @@ export function saveImageErrorResult({
   startTime: number;
   error: unknown;
   requestBody?: unknown;
+  /** Fixed diagnostic for a metadata-only row; never derived from provider payload. */
+  metadataError?: string;
   path?: string;
   retryable?: boolean;
 }) {
-  saveCallLog({
-    method: "POST",
-    path,
-    status,
-    model: `${provider}/${model}`,
-    provider,
-    duration: Date.now() - startTime,
-    error: stringifyImageErrorForLog(error).slice(0, 500),
-    requestBody,
-  }).catch(() => {});
+  saveCallLog(
+    {
+      method: "POST",
+      path,
+      status,
+      model: `${provider}/${model}`,
+      provider,
+      duration: Date.now() - startTime,
+      error: metadataError ?? stringifyImageErrorForLog(error).slice(0, 500),
+      requestBody: metadataError === undefined ? requestBody : null,
+    },
+    metadataError !== undefined
+  ).catch(() => {});
 
   return {
     success: false,

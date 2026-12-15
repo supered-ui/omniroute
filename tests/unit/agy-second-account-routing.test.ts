@@ -22,12 +22,6 @@ import test from "node:test";
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-agy-second-"));
 process.env.DATA_DIR = DATA_DIR;
 
-const core = await import("../../src/lib/db/core.ts");
-const providersDb = await import("../../src/lib/db/providers.ts");
-const settingsDb = await import("../../src/lib/db/settings.ts");
-const { getProviderCredentials } = await import("../../src/sse/services/auth.ts");
-const acp = await import("../../open-sse/services/agyCliAcp.ts");
-
 /**
  * A fake agy: a model catalog, a usage envelope, and an ACP session whose reply
  * names the home the process was started in. `--version` answers the gate.
@@ -42,8 +36,9 @@ if (args.includes("--version")) {
   process.stdout.write("agy 1.5.24\\n");
   process.exit(0);
 }
+const offers = fs.existsSync(home + "/models.txt") ? fs.readFileSync(home + "/models.txt", "utf8") : "gemini-3-pro\\tGemini 3 Pro\\n";
 if (args[0] === "models") {
-  process.stdout.write("gemini-3-pro\\tGemini 3 Pro\\n");
+  process.stdout.write(offers);
   process.exit(0);
 }
 if (args[0] === "usage") {
@@ -77,6 +72,9 @@ if (args[0] === "usage") {
 const chunk = (sessionId, text) =>
   write({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
 const sessionId = "session-home";
+let currentModel = "gemini-3-pro";
+const options = offers.trim().split("\\n").map(line => ({ value: line.split("\\t")[0] }));
+const configOptions = () => [{ id: "model", type: "select", currentValue: currentModel, options }];
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let message;
@@ -86,11 +84,16 @@ rl.on("line", (line) => {
     return;
   }
   if (message.method === "session/new" || message.method === "session/resume") {
-    reply(message.id, { sessionId, models: { currentModelId: "gemini-3-pro" }, configOptions: [] });
+    reply(message.id, { sessionId, models: { currentModelId: currentModel }, configOptions: configOptions() });
+    return;
+  }
+  if (message.method === "session/set_config_option") {
+    if (message.params.configId === "model" && options.some(o => o.value === message.params.value)) currentModel = message.params.value;
+    reply(message.id, { configOptions: configOptions() });
     return;
   }
   if (message.method === "session/prompt") {
-    chunk(sessionId, "home=" + Buffer.from(home).toString("base64"));
+    chunk(sessionId, "model=" + currentModel + " home=" + Buffer.from(home).toString("base64"));
     reply(message.id, { stopReason: "end_turn" });
     return;
   }
@@ -142,12 +145,19 @@ const fake = installFakeAgy();
 setEnv({
   AGY_CLI_TRANSPORT: "acp",
   AGY_PATH: fake.launcher,
+  OMNIROUTE_AGY_AUTOINSTALL: "0",
   AGY_CLI_ACCOUNTS_DIR: HOMES,
   AGY_BRIDGE_START_TIMEOUT_MS: "15000",
   HOME: AMBIENT,
   USERPROFILE: AMBIENT,
   LOCALAPPDATA: AMBIENT,
 });
+
+const core = await import("../../src/lib/db/core.ts");
+const providersDb = await import("../../src/lib/db/providers.ts");
+const settingsDb = await import("../../src/lib/db/settings.ts");
+const { getProviderCredentials } = await import("../../src/sse/services/auth.ts");
+const acp = await import("../../open-sse/services/agyCliAcp.ts");
 
 test.after(async () => {
   await acp.shutdownAgyPool();
@@ -170,11 +180,17 @@ const userMessage = (text: string) => ({
 });
 
 /** The home the turn actually ran in, as the CLI reported it. */
-async function runTurn(credentials: Record<string, unknown>): Promise<string> {
+async function runTurn(
+  credentials: Record<string, unknown>,
+  model = "gemini-3-pro",
+  expectedModel = model
+): Promise<string> {
   const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.ts");
-  const executor = new AntigravityExecutor();
+  const executor = new AntigravityExecutor(
+    credentials.provider === "agy-acp" ? { provider: "agy-acp" } : undefined
+  );
   const result = await executor.execute({
-    model: "gemini-3-pro",
+    model,
     body: userMessage("where am I?"),
     stream: true,
     credentials: credentials as never,
@@ -184,6 +200,7 @@ async function runTurn(credentials: Record<string, unknown>): Promise<string> {
   const body = await response.text();
   // Base64: the reply travels through JSON, so a Windows path would otherwise be
   // cut at its first backslash (and an escaping bug would look like a wrong home).
+  assert.equal(/model=([^ ]+) home=/.exec(body)?.[1], expectedModel);
   const match = /home=([A-Za-z0-9+/=]+)/.exec(body);
   assert.ok(match, `the CLI reported the home it ran in: ${body.slice(0, 200)}`);
   return path.resolve(Buffer.from(match[1], "base64").toString("utf8"));
@@ -325,6 +342,183 @@ test("the provider override beats the global strategy, and each pick keeps its h
   assert.deepEqual([...homes].sort(), [path.resolve(HOME_A), path.resolve(HOME_B)].sort());
 
   await settingsDb.updateSettings({ providerStrategies: {} });
+});
+
+async function addAcp(agyHome: string, agyTier?: string, agyTierId?: string) {
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: agyHome,
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: {
+      transport: "acp",
+      agyHome,
+      agyTier,
+      agyTierId,
+      agyStorage: "file",
+      quotaPreflightEnabled: false,
+    },
+  });
+  return String(row.id);
+}
+
+test("a dedicated ACP account choice beats session affinity and never widens its scope", async () => {
+  const { selectChatCredentials } =
+    await import("../../src/sse/handlers/chatCredentialSelection.ts");
+  const stale = await addAcp("invalid!");
+  const missing = await addAcp("");
+  const first = await addAcp("aaaaaaaa", "Google AI Pro · Trial");
+  const second = await addAcp("bbbbbbbb", "Google AI Pro");
+  for (const model of ["gemini-4-carbon", "gemini-4-neon-high[1m]", "claude-sonnet-5-5"]) {
+    const automatic = await getProviderCredentials("agy-acp", null, [first, second], model);
+    assert.ok(automatic && "connectionId" in automatic && automatic.connectionId === second, model);
+    const restricted = await getProviderCredentials("agy-acp", null, [first], model);
+    assert.ok(!restricted || !("connectionId" in restricted), "never widen an allowlist");
+  }
+  const sharedTrial = await getProviderCredentials("agy-acp", null, [first], "gemini-4-hydrogen");
+  assert.ok(sharedTrial && "connectionId" in sharedTrial && sharedTrial.connectionId === first);
+  const eligible = await getProviderCredentials(
+    "agy-acp",
+    null,
+    [stale, missing, second],
+    "gemini-4-hydrogen-high"
+  );
+  assert.ok(eligible && "connectionId" in eligible && eligible.connectionId === second);
+  const { readAgyCliModels, toDiscoveryModels } =
+    await import("../../open-sse/services/agyCliModels.ts");
+  const { importManagedModels } =
+    await import("../../src/lib/providerModels/managedModelImport.ts");
+  const shared = "gemini-3-pro\tGemini 3 Pro\ngemini-4-hydrogen-high\tHydrogen\n";
+  fs.writeFileSync(path.join(HOME_A, "models.txt"), shared);
+  fs.writeFileSync(
+    path.join(HOME_B, "models.txt"),
+    shared + "gemini-4-carbon-high\tCarbon\ngemini-4-neon-high\tNeon\n"
+  );
+  const catalog = [
+    { id: "gemini-4-carbon" },
+    { id: "gemini-4-carbon-high" },
+    { id: "gemini-4-neon-high" },
+  ];
+  for (const connectionId of [first, second]) {
+    const row = await providersDb.getProviderConnectionById(connectionId);
+    const live = await readAgyCliModels({
+      connectionId,
+      provider: "agy-acp",
+      providerSpecificData: row?.providerSpecificData,
+      binary: fake.launcher,
+    });
+    assert.equal(live.failure, undefined);
+    assert.equal(
+      live.models.some(({ id }) => id === "gemini-4-carbon-high"),
+      connectionId === second
+    );
+    await importManagedModels({
+      providerId: "agy-acp",
+      connectionId,
+      expectedAgyHome: connectionId === first ? "aaaaaaaa" : "bbbbbbbb",
+      mode: "merge",
+      fetchedModels: toDiscoveryModels(live.models, catalog),
+    });
+  }
+  for (const [model, variant] of [
+    ["gemini-4-carbon", "gemini-4-carbon-high"],
+    ["gemini-4-carbon-high", "gemini-4-carbon-high"],
+    ["gemini-4-neon", "gemini-4-neon-high"],
+  ]) {
+    const auto = await getProviderCredentials("agy-acp", null, null, model);
+    assert.ok(auto && "connectionId" in auto && auto.connectionId === second, model);
+    assert.equal(await runTurn({ ...auto }, model, variant), HOME_B);
+  }
+  const broken = await addAcp("dddddddd", "Google AI Pro · Trial");
+  core
+    .getDbInstance()
+    .prepare("INSERT INTO key_value (namespace, key, value) VALUES (?, ?, ?)")
+    .run("syncedAvailableModels", `agy-acp:${broken}`, "{not-json");
+  const unsupported = await getProviderCredentials(
+    "agy-acp",
+    null,
+    [second, broken],
+    "claude-sonnet-5-5"
+  );
+  assert.ok(
+    !unsupported || !("connectionId" in unsupported),
+    "keep the intact paid catalog binding"
+  );
+  const select = (
+    id: string,
+    allowed: string[] | null,
+    excluded: string[] = [],
+    ownerConnectionId?: string
+  ) =>
+    selectChatCredentials({
+      provider: "agy-acp",
+      model: "gemini-4-carbon",
+      ownerConnectionId,
+      forcedConnectionId: id,
+      allowedConnections: allowed,
+      excluded: new Set(excluded),
+      options: {
+        explicitConnectionPin: true,
+        sessionKey: "shared-conversation",
+        sessionAffinityTtlMs: 60_000,
+      },
+    });
+  const a = await select(first, null);
+  const { upsertSessionAccountAffinity } =
+    await import("../../src/lib/db/sessionAccountAffinity.ts");
+  upsertSessionAccountAffinity("shared-conversation", "agy-acp", first, Date.now(), 60_000);
+  const b = await select(second, null);
+  assert.ok(a && "connectionId" in a && a.connectionId === first);
+  assert.ok(b && "connectionId" in b && b.connectionId === second);
+  const selectedA: Record<string, unknown> = { ...a };
+  const selectedB: Record<string, unknown> = { ...b };
+  assert.equal(selectedA.provider, "agy-acp");
+  assert.equal(selectedB.provider, "agy-acp");
+  assert.equal(await runTurn(selectedA, "gemini-4-hydrogen-high"), HOME_A);
+  assert.equal(await runTurn(selectedB, "gemini-4-carbon", "gemini-4-carbon-high"), HOME_B);
+  assert.equal(await readQuota(selectedA), 25);
+  assert.equal(await readQuota(selectedB), 75);
+  assert.equal(await select(second, []), null);
+  assert.equal(await select(second, [first]), null);
+  assert.equal(await select(second, null, [second]), null);
+  assert.equal(await select(second, null, [], first), null);
+  await providersDb.updateProviderConnection(second, {
+    rateLimitedUntil: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const cooling = await select(second, null);
+  assert.ok(
+    cooling && "allRateLimited" in cooling && cooling.allRateLimited,
+    "the selected account is cooling down"
+  );
+});
+
+test("ACP fill-first follows paid priority and failover without moving the trial", async () => {
+  await settingsDb.updateSettings({ fallbackStrategy: "fill-first", providerStrategies: {} });
+  const trial = await addAcp("eeeeeeee", "Pro", "pro-trial");
+  const pro = await addAcp("ffffffff", "Paid Pro", "pro");
+  const ultra = await addAcp("cccccccc", "Google AI Ultra", "ultra");
+  const pool = [trial, pro, ultra];
+  const { syncAgyAccountTier } = await import("../../src/lib/oauth/utils/agyAcpAccounts.ts");
+  await syncAgyAccountTier(trial, "eeeeeeee", "Google AI Pro");
+  const pick = async (model: string, excluded: string | null = null) => {
+    const selected = await getProviderCredentials("agy-acp", excluded, pool, model);
+    assert.ok(selected && "connectionId" in selected);
+    return selected.connectionId;
+  };
+  assert.equal(await pick("gemini-4-hydrogen"), trial);
+  assert.equal(await pick("gemini-4-carbon"), pro);
+  assert.equal(await pick("gemini-4-carbon", pro), ultra);
+  await providersDb.updateProviderConnection(pro, { priority: 30 });
+  await providersDb.updateProviderConnection(ultra, { priority: 20 });
+  assert.equal(await pick("gemini-4-hydrogen"), trial);
+  assert.equal(await pick("gemini-4-carbon"), ultra);
+  await providersDb.updateProviderConnection(ultra, {
+    rateLimitedUntil: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(await pick("gemini-4-carbon"), pro);
+  const exhausted = await getProviderCredentials("agy-acp", pro, pool, "gemini-4-carbon");
+  assert.ok(!exhausted || !("connectionId" in exhausted), "no fallback to an ineligible trial");
 });
 
 test("a pin keeps its account and its home across turns", async () => {

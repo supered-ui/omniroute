@@ -39,6 +39,7 @@ import { resolveStreamReadinessTimeout } from "../../utils/streamReadinessPolicy
 import { maybeFallbackAfterReadiness } from "./streamReadinessFallback.ts";
 import { captureStreamReasoningForReplay } from "./streamReasoningCapture.ts";
 import { resolveStreamStateBody } from "./streamStateBody.ts";
+import { processingRequest } from "./providerRequestRegistration.ts";
 import { isUnpricedMeteredCost, meteredBudgetCost } from "@/lib/usage/meteredBudgetPolicy";
 import { resolveSuppressThinkClose } from "../../utils/thinkCloseMarker.ts";
 import { hasActiveClaudeThinking } from "../../utils/thinkingBudget.ts";
@@ -207,7 +208,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     baseTimeoutMs: STREAM_READINESS_TIMEOUT_MS,
     provider,
     model,
-    body: (finalBody || translatedBody) as Record<string, unknown> | null | undefined,
+    body: processingRequest(provider, finalBody, translatedBody),
     sourceBody: body as Record<string, unknown> | null | undefined,
     maxTimeoutMs: agentGoalPolicy.detected
       ? Math.max(STREAM_READINESS_MAX_TIMEOUT_MS, agentGoalPolicy.readinessMaxTimeoutMs)
@@ -419,6 +420,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     await runWithCodexResponseFence(failureResponseOwner, () => onRequestSuccess(), true);
   }
 
+  const contextRequest = processingRequest(provider, finalBody, translatedBody ?? body);
   const responseModel = modelAfterFamilyFallback(model, currentModel, effectiveModel, finalBody);
   const billingModel = resolveFamilyFallbackBillingModel(model, responseModel);
   const billServedModel = billingModel !== model;
@@ -525,7 +527,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
           streamResponseBody,
           clientResponseFormat,
           responseToolNameMap,
-          providerRequestBody: finalBody || translatedBody || body,
+          providerRequestBody: contextRequest,
           translatedBody,
           reasoningReplayHistory,
           provider,
@@ -649,6 +651,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
       buyerCostMicro,
       responseBody: callLogResponseBody ?? streamResponseBody,
       providerRequest: finalBody || translatedBody,
+      contextRequest,
       providerResponse: providerPayload,
       clientResponse: clientPayload ?? streamResponseBody ?? undefined,
       claudeCacheMeta: claudePromptCacheLogMeta,
@@ -788,7 +791,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     !isResponsesEndpoint &&
     !isDroidCLI;
   // Response arguments belong to the client's schema, before provider cloaking.
-  const streamStateBody = resolveStreamStateBody(clientResponseFormat, body, finalBody);
+  const streamStateBody = resolveStreamStateBody(clientResponseFormat, body, contextRequest);
 
   // Client's explicit thinking intent (Anthropic Messages shape). Claude Code
   // sends `{type:"enabled"}` or `{type:"adaptive"}` to opt into relaying

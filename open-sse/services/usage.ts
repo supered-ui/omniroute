@@ -144,7 +144,7 @@ export type { UsageFetcherProvider } from "./usage/fetcherProviders.ts";
  */
 export async function getUsageForProvider(
   connection: UsageProviderConnection,
-  options: { forceRefresh?: boolean; includePlan?: boolean } = {}
+  options: { forceRefresh?: boolean; includePlan?: boolean; quotaOnly?: boolean } = {}
 ) {
   const { id, provider, accessToken, apiKey, providerSpecificData, projectId, email } = connection;
 
@@ -195,7 +195,10 @@ export async function getUsageForProvider(
       // `getAntigravityUsage` would spend a token this transport exists to
       // avoid (see services/agyTransport.ts).
       if (isAgyAcpConnection({ provider, providerSpecificData })) {
-        return await getAgyCliUsage({ id, provider, providerSpecificData });
+        return await getAgyCliUsage(
+          { id, provider, providerSpecificData },
+          { forceRefresh: options.forceRefresh === true }
+        );
       }
       return await getAntigravityUsage(
         provider,

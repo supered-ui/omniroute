@@ -13,8 +13,10 @@ import {
 
 import { getDbInstance } from "./core";
 import { withCodexConnectionWrite, StaleCodexOperationError } from "./codexConnectionFences";
+import { syncedAvailableModelRepositories } from "./repositories/syncedAvailableModelRepositories";
 import { isSyncedAtFresh } from "./models/syncedCatalogFreshness";
 import { getProviderConnectionsCount, touchConnectionSyncedModelsAt } from "./providers";
+import { assertCurrentAgyHome, createAgyCatalogFilter } from "./providers/agyAccountHome";
 import { getModelAliases } from "./models/aliases";
 import { type JsonRecord, getKeyValue } from "./models/shared";
 import { createCatalogRowMemo } from "./models/catalogRowMemo";
@@ -27,8 +29,13 @@ import {
   deleteSyncedAvailableModelsForProvider as deleteSyncedAvailableModelsForProviderInternal,
   finishSyncedAvailableModelsWrite,
   persistCanonicalSyncedAvailableModels,
+  scheduleReconcileAfterSyncWrite,
+  writeCanonicalCatalog,
 } from "./models/syncedAvailableModelPersistence";
-import { finishModelCatalogWriteWithBackup } from "./models/modelCatalogWriteSignals";
+import {
+  commitModelCatalogWrites,
+  finishModelCatalogWriteWithBackup,
+} from "./models/modelCatalogWriteSignals";
 import {
   readCompatList,
   writeCompatList,
@@ -124,10 +131,13 @@ function readCustomModelValue(db: ReturnType<typeof getDbInstance>, providerId: 
   return getKeyValue(row).value;
 }
 
-export async function getCustomModels(providerId?: string) {
-  if (!providerId) return getAllCustomModels();
+function readCustomModels(providerId: string) {
   const value = readCustomModelValue(getDbInstance(), providerId);
   return value ? parseCustomModels(providerId, value) : [];
+}
+
+export async function getCustomModels(providerId?: string) {
+  return providerId ? readCustomModels(providerId) : getAllCustomModels();
 }
 
 export async function getAllCustomModels() {
@@ -254,27 +264,32 @@ export async function addCustomModel(
   return model;
 }
 
-/**
- * Replace the entire custom models list for a provider.
- * Preserves per-model compatibility overrides for models that still exist.
- */
+export type CustomModelInput = {
+  id: string;
+  name?: string;
+  source?: string;
+  apiFormat?: string;
+  supportedEndpoints?: string[];
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  description?: string;
+  supportsThinking?: boolean;
+  targetFormat?: string;
+  generationConfig?: { preset?: string };
+  isFree?: boolean;
+};
+
+/** Replace a provider's custom models, preserving compatibility overrides for retained models. */
 export async function replaceCustomModels(
   providerId: string,
-  models: Array<{
-    id: string;
-    name?: string;
-    source?: string;
-    apiFormat?: string;
-    supportedEndpoints?: string[];
-    inputTokenLimit?: number;
-    outputTokenLimit?: number;
-    description?: string;
-    supportsThinking?: boolean;
-    targetFormat?: string;
-    generationConfig?: { preset?: string };
-    isFree?: boolean;
-  }>,
-  { allowEmpty = false }: { allowEmpty?: boolean } = {}
+  models: CustomModelInput[],
+  {
+    allowEmpty = false,
+    agyProfile,
+  }: {
+    allowEmpty?: boolean;
+    agyProfile?: { connectionId: string; home: string };
+  } = {}
 ) {
   // Guard: skip destructive clear when the caller hasn't explicitly opted in.
   // This prevents callers from wiping manually added models when the
@@ -284,8 +299,19 @@ export async function replaceCustomModels(
     return Array.isArray(existing) ? existing : [];
   }
 
-  const db = getDbInstance();
   const existing = await getCustomModels(providerId);
+  const write = () => {
+    if (agyProfile) assertCurrentAgyHome(agyProfile.connectionId, agyProfile.home);
+    return writeCustomModels(providerId, models, existing);
+  };
+  const merged = agyProfile ? getDbInstance().transaction(write)() : write();
+  finishModelCatalogWriteWithBackup();
+  notifyQuotaCombosForProvider(providerId);
+  return merged;
+}
+
+function writeCustomModels(providerId: string, models: CustomModelInput[], existing: unknown) {
+  const db = getDbInstance();
   const existingMap = new Map<string, JsonRecord>();
   if (Array.isArray(existing)) {
     for (const m of existing) {
@@ -378,9 +404,6 @@ export async function replaceCustomModels(
       "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('customModels', ?, ?)"
     ).run(providerId, JSON.stringify(merged));
   }
-
-  finishModelCatalogWriteWithBackup();
-  notifyQuotaCombosForProvider(providerId);
   return merged;
 }
 
@@ -460,24 +483,60 @@ export async function removeCustomModel(providerId: string, modelId: string) {
   return true;
 }
 
-// syncedAvailableModels keys are `<providerId>:<connectionId>`.
+const connectionCatalogs = syncedAvailableModelRepositories.legacySync.syncedModels;
+
+function readConnectionCatalog(providerId: string, key: string): SyncedAvailableModel[] {
+  const value = connectionCatalogs.readConnectionCatalog(key);
+  if (!value) return [];
+  try {
+    return normalizeSyncedAvailableModels(JSON.parse(value), providerId);
+  } catch {
+    return [];
+  }
+}
+
 export async function getSyncedAvailableModelsForConnection(
   providerId: string,
   connectionId: string
 ): Promise<SyncedAvailableModel[]> {
-  const db = getDbInstance();
+  return readConnectionCatalog(providerId, `${providerId}:${connectionId}`);
+}
+
+/** An ACP connection can change owners without changing its id. Commit both catalogs or neither. */
+export function commitAgyModelImport({
+  connectionId,
+  expectedAgyHome,
+  customModels,
+  discoveredModels,
+  preserveCompat,
+}: {
+  connectionId: string;
+  expectedAgyHome: string;
+  customModels: CustomModelInput[];
+  discoveredModels: SyncedAvailableModel[];
+  preserveCompat: () => undefined;
+}): JsonRecord[] {
+  const providerId = "agy-acp";
   const key = `${providerId}:${connectionId}`;
-  const row = db
-    .prepare("SELECT value FROM key_value WHERE namespace = 'syncedAvailableModels' AND key = ?")
-    .get(key);
-  const value = getKeyValue(row).value;
-  if (!value) return [];
-  try {
-    const models = JSON.parse(value);
-    return normalizeSyncedAvailableModels(models, providerId);
-  } catch {
-    return [];
-  }
+  const normalized = normalizeSyncedAvailableModels(discoveredModels, providerId);
+  let persistedModels: JsonRecord[] = [];
+  let reconcile = false;
+  commitModelCatalogWrites(getDbInstance(), () => {
+    assertCurrentAgyHome(connectionId, expectedAgyHome);
+    persistedModels = writeCustomModels(providerId, customModels, readCustomModels(providerId));
+    preserveCompat();
+    if (discoveredModels.length > 0) {
+      const result = writeCanonicalCatalog(key, normalized, (models) =>
+        normalizeSyncedAvailableModels(models, providerId)
+      );
+      reconcile = result?.windowsChanged ?? false;
+      touchConnectionSyncedModelsAt(connectionId);
+    }
+    assertCurrentAgyHome(connectionId, expectedAgyHome);
+  });
+  if (reconcile) scheduleReconcileAfterSyncWrite(providerId);
+  notifyQuotaCombosForProvider(providerId);
+  return persistedModels;
 }
 
 /** Read only the active selected Antigravity account's fresh catalog, never its siblings. */
@@ -504,9 +563,10 @@ export async function getSyncedAvailableModels(
     )
     .all(`${providerId}:%`);
   const map = new Map<string, SyncedAvailableModel>();
+  const eligible = createAgyCatalogFilter();
   for (const row of rows) {
     const { key, value } = getKeyValue(row);
-    if (!key || value === null) continue;
+    if (!key || value === null || !eligible(key)) continue;
     const models = normalizeSyncedAvailableModels(JSON.parse(value), providerId);
     for (const m of models) {
       if (m.id) map.set(m.id, m);
@@ -583,9 +643,10 @@ function readSyncedModelsByConnection(
     )
     .all(prefix, `${providerId};`);
   const result: SyncedAvailableModelsByConnection = {};
+  const eligible = createAgyCatalogFilter();
   for (const row of rows) {
     const { key, value } = getKeyValue(row);
-    if (!key || value === null || !key.startsWith(prefix)) continue;
+    if (!key || value === null || !key.startsWith(prefix) || !eligible(key)) continue;
     try {
       const connectionId = key.slice(prefix.length);
       const decode = () => normalizeSyncedAvailableModels(JSON.parse(value), providerId);
@@ -611,9 +672,10 @@ export async function getAllSyncedAvailableModels(): Promise<
     .all();
   // Group by providerId (before the colon)
   const byProvider = new Map<string, Map<string, SyncedAvailableModel>>();
+  const eligible = createAgyCatalogFilter();
   for (const row of rows) {
     const { key, value } = getKeyValue(row);
-    if (!key || value === null) continue;
+    if (!key || value === null || !eligible(key)) continue;
     const providerId = key.split(":")[0];
     if (!byProvider.has(providerId)) byProvider.set(providerId, new Map());
     const models = normalizeSyncedAvailableModels(JSON.parse(value), providerId);
@@ -642,7 +704,8 @@ export async function getActiveProvidersWithSyncedModel(modelId: string): Promis
   const db = getDbInstance();
   const rows = db
     .prepare(
-      `SELECT DISTINCT pc.provider AS provider
+      `SELECT DISTINCT pc.provider AS provider,
+              CASE WHEN pc.provider = 'agy-acp' THEN 'agy-acp:' || pc.id END AS acpKey
        FROM provider_connections pc
        JOIN key_value kv
          ON kv.namespace = 'syncedAvailableModels'
@@ -655,7 +718,8 @@ export async function getActiveProvidersWithSyncedModel(modelId: string): Promis
            json_extract(synced_model.value, '$.model')
          ) = ?
        UNION
-       SELECT DISTINCT pc.provider AS provider
+       SELECT DISTINCT pc.provider AS provider,
+              CASE WHEN pc.provider = 'agy-acp' THEN 'agy-acp:' || pc.id END AS acpKey
        FROM provider_connections pc
        JOIN key_value kv
          ON kv.namespace = 'customModels'
@@ -668,16 +732,20 @@ export async function getActiveProvidersWithSyncedModel(modelId: string): Promis
            json_extract(custom_model.value, '$.model')
          ) = ?`
     )
-    .all(modelId, modelId) as Array<{ provider?: unknown }>;
+    .all(modelId, modelId) as Array<{ provider?: unknown; acpKey: string | null }>;
 
-  return rows
-    .map((row) => row.provider)
-    .filter((provider): provider is string => typeof provider === "string" && provider.length > 0)
-    .filter(
-      (provider) =>
-        !isRetiredGitHubCopilotModelId(provider, modelId) &&
-        !isAntigravityClientOnlyModelId(provider, modelId)
-    );
+  const eligible = createAgyCatalogFilter();
+  const providers = new Set<string>();
+  for (const { provider, acpKey } of rows) {
+    if (typeof provider !== "string" || !provider || (acpKey && !eligible(acpKey))) continue;
+    if (
+      isRetiredGitHubCopilotModelId(provider, modelId) ||
+      isAntigravityClientOnlyModelId(provider, modelId)
+    )
+      continue;
+    providers.add(provider);
+  }
+  return [...providers];
 }
 
 /**
@@ -687,11 +755,13 @@ export async function getActiveProvidersWithSyncedModel(modelId: string): Promis
 export async function replaceSyncedAvailableModelsForConnection(
   providerId: string,
   connectionId: string,
-  models: SyncedAvailableModelInput[]
+  models: SyncedAvailableModelInput[],
+  expectedAgyHome?: string
 ): Promise<SyncedAvailableModel[]> {
   const key = `${providerId}:${connectionId}`;
   const normalizedModels = normalizeSyncedAvailableModels(models, providerId);
   const applied = withCodexConnectionWrite(connectionId, () => {
+    assertCurrentAgyHome(connectionId, expectedAgyHome);
     persistCanonicalSyncedAvailableModels(key, normalizedModels, normalizeSyncedAvailableModels);
     // Catalog and sync timestamp belong to one operation/owner and commit together.
     if (connectionId) touchConnectionSyncedModelsAt(connectionId);

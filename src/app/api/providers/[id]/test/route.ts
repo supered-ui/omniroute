@@ -1056,11 +1056,10 @@ export async function testSingleConnection(
     // instead. The probe spawns a local process, so it obeys the same spawn
     // gate as the API-key path (S-01): a remote caller cannot make the host run
     // the CLI.
-    // Deliberately outside runWithProxyContext: the probe is a local CLI
-    // process, and the connection's proxy belongs to OmniRoute's own egress —
-    // the CLI has its own.
+    // Reuse the selection logged below. A second lookup could rotate the proxy.
     const acpResult = await testAgyAcpConnection(connection, {
       allowLocalSpawn: options.allowLocalSpawn ?? true,
+      proxyDecision: proxyInfo,
     });
 
     if (acpResult) {
@@ -1118,7 +1117,12 @@ export async function testSingleConnection(
   // it on (new connections start isActive:false and would stay off /v1/models forever), unless an
   // operator switched it off or the caller passed activateUnverified:false (#16190).
   if (result.skipped === true) {
-    if (latest.isActive !== true && !operatorDisabled && options.activateUnverified !== false) {
+    if (
+      provider !== "agy-acp" &&
+      latest.isActive !== true &&
+      !operatorDisabled &&
+      options.activateUnverified !== false
+    ) {
       try {
         await updateProviderConnection(connectionId, { isActive: true });
       } catch (activateError) {
@@ -1156,7 +1160,7 @@ export async function testSingleConnection(
     connection as { rateLimitedUntil?: string | null },
     result.valid
   );
-  await persistConnectionTestHealth({
+  const applied = await persistConnectionTestHealth({
     connectionId,
     provider,
     connection,
@@ -1168,6 +1172,15 @@ export async function testSingleConnection(
     now,
     persist: updateProviderConnection,
   });
+  if (!applied && provider === "agy-acp") {
+    return {
+      valid: false,
+      skipped: true,
+      error: "ACP connection changed during the probe. Retry.",
+      diagnosis: null,
+      latencyMs,
+    };
+  }
   // Once persisted, same gate as the error state: a valid probe also closes a DEGRADED breaker.
   if (clearErrorState) clearTestedBreakers(provider, connectionId);
   // Clear the verification link and routing pause once a conclusive probe passes.

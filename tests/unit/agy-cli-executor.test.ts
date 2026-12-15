@@ -149,7 +149,7 @@ describe("agyConversationScope", () => {
     assert.ok(scope);
     assert.equal(agyConversationScope("agy-acp", "key-a", "conversation"), scope);
     assert.notEqual(agyConversationScope("agy-acp", "key-b", "conversation"), scope);
-    assert.notEqual(agyConversationScope("agy-acp", "key-a", "other"), scope);
+    assert.notEqual(agyConversationScope("agy-acp", "key-a", "conversation-2"), scope);
   });
 
   it("requires a caller and conversation and only applies to Antigravity", () => {
@@ -267,6 +267,21 @@ describe("the rendered bodies", () => {
 });
 
 describe("agyErrorResponse", () => {
+  it("retains the native refusal through public error projection", async () => {
+    const { AgyNativeOrchestratorError } =
+      await import("../../open-sse/services/agyCliProtocol.ts");
+    const { AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE, isAgyNativeOrchestratorFailure } =
+      await import("../../open-sse/services/agyNativeOrchestrator.ts");
+    const response = agyErrorResponse(new AgyNativeOrchestratorError("Native model unavailable."));
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE);
+    assert.equal(isAgyNativeOrchestratorFailure(response), true);
+    assert.equal(
+      isAgyNativeOrchestratorFailure(agyErrorResponse(new AgyTurnError("Ordinary failure", 400))),
+      false
+    );
+  });
+
   it("keeps the status the transport derived from agy's own words", () => {
     assert.equal(agyErrorResponse(new AgyTurnError("spent", 402)).status, 402);
     assert.equal(agyErrorResponse(new AgyTurnError("quota", 429)).status, 429);

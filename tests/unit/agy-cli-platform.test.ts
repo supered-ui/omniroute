@@ -27,6 +27,7 @@ import {
   newHome,
   ownAgyPath,
   readAccountToken,
+  requiresAgySignIn,
   tokenFile,
   windowsMcpShim,
   windowsNcBuild,
@@ -252,12 +253,46 @@ test("accountEnv isolates the home and forces the file-backed sign-in", () => {
     // the home's file rather than the keyring every account would share.
     SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
   });
-  // Windows resolves the account's file through USERPROFILE; the SSH marker
-  // there reaches the location eligibility check and can reject a good token.
   assert.deepEqual(accountEnv("C:\\h", "win32"), {
     HOME: "C:\\h",
     USERPROFILE: "C:\\h",
+    SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
   });
+});
+
+test("dedicated Windows launches cannot inherit the shared keyring environment", () => {
+  const parent = { Home: "default", UserProfile: "default", ssh_connection: "" };
+  const scoped = inAccount("C:\\account B", () => childEnv(parent, { HOME: "other" }, "win32"));
+  assert.equal(scoped.HOME, "C:\\account B");
+  assert.equal(scoped.USERPROFILE, "C:\\account B");
+  assert.equal(scoped.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
+  assert.equal("ssh_connection" in scoped, false);
+  assert.equal(childEnv(parent, {}, "win32").ssh_connection, "");
+});
+
+test("malformed homes and pre-isolation Windows homes require a fresh CLI sign-in", () => {
+  const old = { agyHome: "aaaaaaaa", authMethod: "acp-login" };
+  const invalid = { agyHome: "invalid!", agyStorage: "file" };
+  assert.equal(requiresAgySignIn({ providerSpecificData: invalid }, "linux"), true);
+  assert.equal(requiresAgySignIn({ providerSpecificData: old }, "win32"), true);
+  assert.equal(
+    requiresAgySignIn({ providerSpecificData: { agyHome: old.agyHome } }, "win32"),
+    true
+  );
+  assert.equal(requiresAgySignIn({ authType: "oauth", providerSpecificData: old }, "win32"), true);
+  assert.equal(
+    requiresAgySignIn({ providerSpecificData: { ...old, agyStorage: "file" } }, "win32"),
+    false
+  );
+  assert.equal(requiresAgySignIn({ providerSpecificData: old }, "linux"), false);
+});
+
+test("a missing home requires native sign-in but still allows legacy OAuth adoption", () => {
+  for (const platform of ["linux", "win32"] as const) {
+    assert.equal(requiresAgySignIn({ authType: "none" }, platform), true);
+    assert.equal(requiresAgySignIn({ authType: "oauth" }, platform), false);
+    assert.equal(requiresAgySignIn(undefined, platform), false);
+  }
 });
 
 test("inAccount scopes the home to the work and restores it afterwards", () => {
@@ -366,12 +401,30 @@ test("childEnv skips undefined values instead of passing them through", () => {
   assert.equal("DROPPED" in env, false);
 });
 
-test("ensureAgyBinary returns an installed binary without installing", async () => {
+test("ensureAgyBinary returns the host binary inside a separate account scope", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ensure-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const binary = path.join(dir, process.platform === "win32" ? "agy.exe" : "agy");
   fs.writeFileSync(binary, "");
-  const found = await ensureAgyBinary({ PATH: dir }, os.homedir());
+  const found = await inAccount(path.join(dir, "isolated"), () =>
+    ensureAgyBinary({ PATH: dir, OMNIROUTE_AGY_AUTOINSTALL: "0" }, os.homedir())
+  );
   assert.equal(found, binary);
+});
+
+test("every ACP entry point uses host installation rather than the account home", () => {
+  for (const file of [
+    "open-sse/executors/agyCliExecutor.ts",
+    "open-sse/services/agyCliLogin.ts",
+    "open-sse/services/agyCliModels.ts",
+    "open-sse/services/usage/agyCli.ts",
+    "open-sse/handlers/imageGeneration/providers/agyCliImage.ts",
+    "src/app/api/oauth/[provider]/[action]/route.ts",
+  ]) {
+    const source = fs.readFileSync(path.resolve(import.meta.dirname, "../..", file), "utf8");
+    assert.match(source, /\bensureAgyBinary\([^,)]*\)/, file);
+    assert.doesNotMatch(source, /\bfindAgyBinary\(/, file);
+  }
 });
 
 test("ensureAgyBinary honours the auto-install off switch", async () => {

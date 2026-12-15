@@ -58,6 +58,20 @@ test("the provider-limits refresh never refreshes an ACP connection's token", ()
   assert.match(branch, /return \{ connection, usage \};/);
 });
 
+test("usage events and remote OAuth exchanges cannot trigger a local ACP subprocess", () => {
+  const limits = blockAfter(
+    read("src/lib/usage/providerLimits.ts"),
+    "function notifyProviderUsageRecorded(",
+    400
+  );
+  assert.doesNotMatch(limits, /"agy-acp"/);
+  const oauth = read("src/app/api/oauth/[provider]/[action]/route.ts");
+  assert.match(
+    oauth,
+    /request\.headers\.get\(AUTHZ_HEADER_PEER_LOCALITY\) === "loopback"\s*\)\s*\{?\s*triggerAutoModelSync\(connection, \{ mode: "import" \}\)/
+  );
+});
+
 test("token refresh refuses to mint a credential for an ACP connection", () => {
   const source = read("open-sse/services/tokenRefresh.ts");
   const antigravityCase = blockAfter(source, 'case "antigravity":', 2000);
@@ -89,14 +103,24 @@ test("model discovery reads the CLI catalog on ACP instead of the HTTP catalog",
   assert.match(beforeSpawn, /return fallback \?\? errorResponse\(403,/);
   assert.match(
     source.slice(cliAt, httpAt),
-    /return buildApiDiscoveryResponse\(toDiscoveryModels\(cliModels\.models\)\)/
+    /return (?:await )?buildApiDiscoveryResponse\(\s*toDiscoveryModels\(cliModels\.models, staticModels\)/
   );
+});
+
+test("background refresh lets the ACP and Hermes readers resolve their own route once", () => {
+  const source = read("src/domain/quotaCache.ts");
+  const refresh = blockAfter(source, "async function readBackgroundQuota(", 2000);
+  assert.match(refresh, /isAgyAcpConnection\(connection\)/);
+  assert.match(refresh, /connection.provider === "google-ai-ultra-hermes"/);
+  assert.match(refresh, /ownsRoute \? null : await resolveProxyForConnection/);
+  assert.match(refresh, /matchesAgyHome\(entry.connectionId, home\)/);
 });
 
 test("every surface that asks imports the one resolver", () => {
   const files = [
     "open-sse/services/usage.ts",
     "src/lib/usage/providerLimits.ts",
+    "src/domain/quotaCache.ts",
     "open-sse/services/tokenRefresh.ts",
     "src/app/api/providers/[id]/models/route.ts",
     "open-sse/executors/agyCliExecutor.ts",

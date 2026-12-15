@@ -5,7 +5,10 @@ import type {
 import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.ts";
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
-import { enforceResponsesToolHistory } from "../translator/helpers/responsesToolHistory.ts";
+import {
+  enforceResponsesToolHistory,
+  isHermesTransport,
+} from "../translator/helpers/responsesToolHistory.ts";
 import {
   injectMemoryAndSkills,
   mergeInjectedFallbackOwnerNames,
@@ -298,7 +301,6 @@ import {
 } from "@/lib/guardrails/videoBridgeSnapshotRedaction";
 import {
   isImplicitGeminiCacheTarget,
-  isOpenCodeLane,
   normalizeGeminiPromptCacheMode,
   shouldPreserveCacheControl,
   clientSentHonoredCacheControl,
@@ -363,7 +365,7 @@ import type {
   CompressionResult,
 } from "../services/compression/types.ts";
 import {
-  mustKeepAutomaticPrefixHistoryVerbatim,
+  resolveLiveZonePolicy,
   type CachingDetectionContext,
 } from "../services/compression/cachingAware.ts";
 import { runLiveZoneCompression } from "./chatCore/liveZoneCompression.ts";
@@ -1927,13 +1929,11 @@ async function handleChatCoreInner({
           connectionCacheOverride,
         };
         const compressionConfig = resolveCacheAwareConfig(config, compressionInputBody, cacheCtx);
-        const preserveRawPrefixOnMiss = mustKeepAutomaticPrefixHistoryVerbatim(
+        const { useLiveZone, preserveRawPrefixOnMiss } = resolveLiveZonePolicy(
           compressionInputBody,
-          cacheCtx
+          cacheCtx,
+          compressionConfig.liveZone?.enabled === true
         );
-        const useLiveZone =
-          compressionConfig.liveZone?.enabled === true ||
-          (preserveRawPrefixOnMiss && isOpenCodeLane(provider));
         const compressionPrincipalId = apiKeyInfo?.id ? String(apiKeyInfo.id) : undefined;
         const compressionOptions = {
           model: effectiveModel,
@@ -2571,7 +2571,12 @@ async function handleChatCoreInner({
     );
 
   try {
-    if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
+    // These transports validate mixed typed and role-based items together in translateRequest.
+    if (
+      sourceFormat === FORMATS.OPENAI_RESPONSES &&
+      !(provider === "agy-acp" && targetFormat === FORMATS.ANTIGRAVITY) &&
+      !(isHermesTransport(provider) && targetFormat === FORMATS.OPENAI)
+    ) {
       enforceResponsesToolHistory(body as Record<string, unknown>);
     }
     if (nativeResponsesPassthrough) {

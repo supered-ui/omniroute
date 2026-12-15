@@ -148,7 +148,7 @@ export default function EditConnectionModal({
   const t = useTranslations("providers");
   const notify = useNotificationStore();
   const provider = connection?.provider || providerId;
-  const connectionAuthType = connection?.authType;
+  const connectionAuthType = provider === "agy-acp" ? "oauth" : connection?.authType;
   const connectionProviderSpecificData = connection?.providerSpecificData;
   // A retired offer must not trap an existing free-only preference or clear it silently.
   const showFreeModelsToggle =
@@ -276,8 +276,8 @@ export default function EditConnectionModal({
         formData.targetFormat === "openai-responses"));
   const isCustomResponsesConnection = isResponsesConnection && !isCodex && provider !== "openai";
   const isClaude = provider === "claude";
-  const isAntigravityFamily =
-    provider === "antigravity" || provider === "agy" || provider === "agy-acp";
+  // CLI-owned profiles have no editable Cloud Code project or HTTP fingerprint.
+  const isAntigravityFamily = provider === "antigravity" || provider === "agy";
   const localProviderMetadata = getLocalProviderMetadata(provider);
   const isLocalSelfHostedProvider = !!localProviderMetadata;
   const isGooglePse = provider === "google-pse-search";
@@ -878,7 +878,7 @@ export default function EditConnectionModal({
     }
   };
   if (!connection) return null;
-  const isOAuth = connection.authType === "oauth";
+  const isOAuth = connectionAuthType === "oauth";
   const testErrorMeta =
     !testResult?.valid && testResult?.diagnosis?.type
       ? ERROR_TYPE_LABELS[testResult.diagnosis.type] || null
