@@ -486,7 +486,15 @@ function operatorOverridesThinking(body: JsonRecord, cfg: Partial<ThinkingBudget
   );
 }
 
-/** A level the Gemini target accepts stays a level unless the operator overrides it. */
+/**
+ * A level the Gemini target accepts stays a level unless the operator overrides it.
+ * Gemini Web (format "openai", so no nativeGeminiModel is passed) gets the same
+ * exemption for its prefixed ids (#22415): normalizeThinkingLevel would turn
+ * `thinkingLevel: "low"` into a 4096 budget the web resolver buckets as Medium,
+ * and collapse xhigh/max into a High budget instead of the executor's rejection.
+ * Gated on operatorOverridesThinking so AUTO/CUSTOM modes and forcing rules
+ * still run their normal path below (AUTO strips in the switch, CUSTOM rewrites).
+ */
 function normalizeUnlessNativeGeminiLevel(
   body: JsonRecord,
   cfg: Partial<ThinkingBudgetConfig>,
@@ -494,6 +502,10 @@ function normalizeUnlessNativeGeminiLevel(
 ) {
   if (model && !operatorOverridesThinking(body, cfg)) {
     if (explicitNativeGeminiLevel(body, nativeGeminiLevels(model))) return body;
+  }
+  const bodyModel = getStringField(body, "model");
+  if (/^(?:gemini-web|gweb)\//i.test(bodyModel.trim()) && !operatorOverridesThinking(body, cfg)) {
+    return body;
   }
   return normalizeThinkingLevel(body);
 }
@@ -519,9 +531,17 @@ export function applyThinkingBudget(
 
   // Early exit: strip ALL reasoning/thinking params for models that don't support them.
   // Provider-specific Cloud Code restrictions should be handled at the executor boundary.
+  // Exception (#22415): gemini-web/gweb resolve supportsReasoning=false (no native
+  // reasoning output), but the executor now selects and verifies the requested
+  // Low/Medium/High thinking level in the web UI — stripping here dropped the
+  // level before the adapter ever saw it for prefixed ids (`gweb/<model>`).
   const bodyRecord = body as JsonRecord;
   const modelStr = typeof bodyRecord.model === "string" ? bodyRecord.model : "";
-  if (modelStr && !supportsReasoning(modelStr)) {
+  if (
+    modelStr &&
+    !supportsReasoning(modelStr) &&
+    !/^(?:gemini-web|gweb)\//i.test(modelStr.trim())
+  ) {
     return stripThinkingConfig(body);
   }
 
