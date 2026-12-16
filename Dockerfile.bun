@@ -90,7 +90,7 @@ RUN sh scripts/docker/bun-build-retry.sh bun run --quiet build
 # Debian trixie accumulates CVEs awaiting fixes. Wolfi republishes patched packages.
 # Copy Bun from base to keep the builder's pinned version on Wolfi's newer glibc.
 # Keep oven/bun's bun UID/GID 1000 so existing data volumes remain writable.
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:37b0731176b66bf79b928f00b7f0c650d18c633a862ac6b131eef58d2072e709 AS runtime-os
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063 AS runtime-os
 WORKDIR /app
 # Same as Dockerfile's runtime-os: drop the exact-version pins apko writes into /etc/apk/world and
 # bring the pinned base's own packages to the build-time index.
