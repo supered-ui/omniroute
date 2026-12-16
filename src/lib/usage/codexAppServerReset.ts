@@ -28,6 +28,7 @@ import {
   getCodexAppServerUsageAccountKey,
 } from "@omniroute/open-sse/services/usage/codexAppServer.ts";
 import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { TERMINAL_TEST_STATUSES } from "@/shared/utils/parkedStatus";
 import { toProviderLimitsCacheEntry } from "./providerLimitsCache";
 
 type Connection = NonNullable<Awaited<ReturnType<typeof getProviderConnectionById>>>;
@@ -40,7 +41,6 @@ type ResetEvidence = {
   ordinaryLock: ModelLockoutInfo | undefined;
 };
 
-const TERMINAL_STATUSES = new Set(["banned", "expired", "deactivated", "credits_exhausted"]);
 // Default off (#22278): a confirmed reset only clears the local cooldown when the operator opts in.
 const RESET_RELEASES_COOLDOWN_FLAG = "CODEX_APP_SERVER_RESET_RELEASES_COOLDOWN";
 
@@ -142,7 +142,10 @@ async function readMatchingConnection(evidence: ResetEvidence) {
 }
 
 async function recoverObservedCooldown(current: Connection, evidence: ResetEvidence) {
-  if (current.isActive === false || TERMINAL_STATUSES.has(String(current.testStatus).toLowerCase()))
+  if (
+    current.isActive === false ||
+    TERMINAL_TEST_STATUSES.has(String(current.testStatus).toLowerCase())
+  )
     return;
   if (current.provider === "codex") await recoverLegacyScope(current, evidence);
   await recoverParentCooldown(current, evidence);
