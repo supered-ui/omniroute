@@ -44,9 +44,17 @@ import {
 import { decodeRequestBodyBytes, normalizeContentEncoding } from "../utils/requestBodyEncoding";
 import {
   checkResourcePressureGuard,
+  getBackgroundPressureShedCount,
   getResourcePressureObservation,
+  recordBackgroundPressureShed,
+  shouldShedForResourcePressure,
   type PressureSeverity,
 } from "@omniroute/open-sse/utils/resourcePressure.ts";
+import {
+  BACKGROUND_SHED_REASON,
+  resolveRequestPriorityClass,
+  type RequestPriorityClass,
+} from "@omniroute/open-sse/utils/requestPriority.ts";
 
 function parsePositiveInt(value: string | undefined, fallback: number): number {
   const parsed = Number.parseInt(String(value), 10);
@@ -268,7 +276,7 @@ export type ChatAdmissionShedReason =
  * `staleAfterMs`, so calling this on every admitted request does not add
  * per-request I/O.
  *
- * A non-null guard is this request's authoritative "shed now" answer and maps
+ * For interactive callers, a non-null guard is the authoritative "shed now" answer and maps
  * to "critical". A null guard means this request is not shed, but the
  * observation's cached label can still read "critical" for a few more
  * milliseconds until the async refresh settles (or if the last real sample
@@ -278,9 +286,15 @@ export type ChatAdmissionShedReason =
  * same "never downgrades" problem for the "high" queueing bucket, so it is
  * downgraded to "high" here instead.
  */
-export function defaultPressureSeverity(): PressureSeverity {
+export function defaultPressureSeverity(
+  priority: RequestPriorityClass = "interactive"
+): PressureSeverity {
   try {
-    const guard = checkResourcePressureGuard();
+    const guard = checkResourcePressureGuard(priority);
+    if (priority === "background") {
+      // A stale sample cannot authorize shedding, even if its cached severity is still high.
+      return guard ? getResourcePressureObservation().state.severity : "normal";
+    }
     if (guard) return "critical";
     const severity = getResourcePressureObservation().state.severity;
     return severity === "critical" ? "high" : severity;
@@ -300,6 +314,13 @@ export interface ChatAdmissionShedEvent {
   waiting: number;
   queuedBytes: number;
   lane: string;
+  /** Requested reservation charge, not necessarily the complete decoded body. */
+  requestedBytes?: number;
+  waitedMs?: number;
+  inflightBytes: number;
+  maxInflightBytes: number;
+  maxQueuedBytes: number;
+  maxHeavyInFlight: number;
 }
 
 export type ChatAdmissionShedSink = (event: ChatAdmissionShedEvent) => void;
@@ -366,7 +387,7 @@ export class ChatAdmissionController {
     budgetOptions: {
       maxInflightBytes?: number;
       budgetSource?: IngestBudgetSource;
-      checkPressureSeverity?: () => PressureSeverity;
+      checkPressureSeverity?: (priority?: RequestPriorityClass) => PressureSeverity;
     } = {}
   ) {
     if (!Number.isSafeInteger(maxHeavyInFlight) || maxHeavyInFlight < 1) {
@@ -381,7 +402,7 @@ export class ChatAdmissionController {
     this.#onShed = onShed;
     this.#ingestBudget = new IngestByteAdmissionController({
       ...budgetOptions,
-      onShed: (reason, lane) => this.recordShed(reason, lane),
+      onShed: (reason, lane, details) => this.recordShed(reason, lane, details),
     });
     setInterval(() => this.#cleanup(), CHAT_ADMISSION_QUEUE_CLEANUP_INTERVAL_MS).unref();
   }
@@ -479,7 +500,11 @@ export class ChatAdmissionController {
    * exercise the same single path. `lane` is the opaque fairness key (HMAC
    * fingerprint), never a raw credential.
    */
-  recordShed(reason: ChatAdmissionShedReason, lane = "default"): void {
+  recordShed(
+    reason: ChatAdmissionShedReason,
+    lane = "default",
+    details: { requestedBytes?: number; waitedMs?: number } = {}
+  ): void {
     this.#shedTotal += 1;
     this.#shedsByReason.set(reason, (this.#shedsByReason.get(reason) ?? 0) + 1);
     this.#onShed({
@@ -488,6 +513,12 @@ export class ChatAdmissionController {
       waiting: this.waitingCount,
       queuedBytes: this.#queuedBytes,
       lane,
+      requestedBytes: details.requestedBytes,
+      waitedMs: details.waitedMs,
+      inflightBytes: this.inflightBytes,
+      maxInflightBytes: this.maxInflightBytes,
+      maxQueuedBytes: this.maxQueuedBytes,
+      maxHeavyInFlight: this.maxHeavyInFlight,
     });
   }
 
@@ -568,7 +599,12 @@ export class ChatAdmissionController {
     queuedBytes = 0,
     sessionKey = "default"
   ): Promise<ChatAdmissionLease | null> {
-    const deadline = Date.now() + Math.max(0, Math.floor(timeoutMs));
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, Math.floor(timeoutMs));
+    const shedDetails = () => ({
+      requestedBytes: queuedBytes,
+      waitedMs: Math.max(0, Date.now() - startedAt),
+    });
     for (;;) {
       if (signal?.aborted) return null;
       const lease = this.tryAcquireHeavy();
@@ -577,13 +613,13 @@ export class ChatAdmissionController {
       if (remaining <= 0) {
         // Wait window exhausted (or queueMs=0 immediate reject) with capacity still
         // busy — the caller answers the retryable 503. Count it (#11244).
-        this.recordShed("queue_timeout", sessionKey);
+        this.recordShed("queue_timeout", sessionKey, shedDetails());
         return null;
       }
       // Heap valve: refuse to park when the queued-bytes budget is exhausted.
       if (queuedBytes > 0 && this.#queuedBytes + queuedBytes > this.maxQueuedBytes) {
         // Same retryable 503, distinct cause: the wait itself would amplify the heap.
-        this.recordShed("queued_bytes_budget", sessionKey);
+        this.recordShed("queued_bytes_budget", sessionKey, shedDetails());
         return null;
       }
       this.#queuedBytes += queuedBytes;
@@ -635,7 +671,7 @@ export class ChatAdmissionController {
         // The deadline timer won the race: a genuine shed. When the client ABORT
         // won instead (signal aborted while parked), capacity was never denied —
         // the 503 is dropped on the dead connection, so it is not counted (#11244).
-        if (!signal?.aborted) this.recordShed("queue_timeout", sessionKey);
+        if (!signal?.aborted) this.recordShed("queue_timeout", sessionKey, shedDetails());
         return null;
       }
     }
@@ -693,8 +729,8 @@ export class ChatAdmissionController {
     return this.#ingestBudget.budgetSource;
   }
 
-  pressureSeverity(): PressureSeverity {
-    return this.#ingestBudget.pressureSeverity();
+  pressureSeverity(priority?: RequestPriorityClass): PressureSeverity {
+    return this.#ingestBudget.pressureSeverity(priority);
   }
 
   canFitBudget(bytes: number): boolean {
@@ -760,7 +796,7 @@ export class PerConnectionAdmissionController {
       budget?: {
         maxInflightBytes?: number;
         budgetSource?: IngestBudgetSource;
-        checkPressureSeverity?: () => PressureSeverity;
+        checkPressureSeverity?: (priority?: RequestPriorityClass) => PressureSeverity;
       };
     }
   ) {
@@ -803,14 +839,17 @@ export class PerConnectionAdmissionController {
      * binds when the operator explicitly set OMNIROUTE_CHAT_MAX_HEAVY_IN_FLIGHT. */
     countCapEnabled: boolean;
   } {
+    const backgroundSheds = getBackgroundPressureShedCount();
+    const shedsByReason = this.#controller.shedsByReason;
+    if (backgroundSheds > 0) shedsByReason[BACKGROUND_SHED_REASON] = backgroundSheds;
     return {
       activeHeavy: this.#controller.activeHeavy,
       activeHealthyHeadroom: this.#controller.activeHealthyHeadroom,
       queuedBytes: this.#controller.queuedBytes,
       waiting: this.#controller.waitingCount,
       lanes: this.#controller.waitersByKey,
-      shedTotal: this.#controller.shedTotal,
-      shedsByReason: this.#controller.shedsByReason,
+      shedTotal: this.#controller.shedTotal + backgroundSheds,
+      shedsByReason,
       inflightBytes: this.#controller.inflightBytes,
       maxInflightBytes: this.#controller.maxInflightBytes,
       budgetSource: this.#controller.budgetSource,
@@ -1019,19 +1058,27 @@ function parseContentLength(header: string | null): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
+const kAbortChain = Symbol("omniroute.admission.abortChain");
+
 function rebuildRequest(request: Request, body: Uint8Array): Request {
   const headers = new Headers(request.headers);
   // The inbound value may be absent or dishonest. Let the runtime derive the correct value.
   headers.delete("content-length");
   // The body is already decoded (decodeAdmittedBody), so the encoding must not ride along.
   headers.delete("content-encoding");
-  return new Request(request.url, {
+  const rebuilt = new Request(request.url, {
     method: request.method,
     headers,
     body,
     signal: request.signal,
     duplex: "half",
   } as RequestInit & { duplex: "half" });
+  // Undici follows an init signal through weak references, and a Request signal does not hold its
+  // controller. Downstream code usually keeps only `request.signal`, so tie both Requests to that
+  // native signal: the client abort then survives GC, and `clone()` still finds its dependents
+  // because the signal is left untouched.
+  Object.defineProperty(rebuilt.signal, kAbortChain, { value: { source: request, rebuilt } });
+  return rebuilt;
 }
 
 /**
@@ -1141,12 +1188,13 @@ export async function admitChatRequest(
     return { admit: true, request: rebuildRequest(request, decodedBypass.body), lease: NULL_LEASE };
   }
 
-  // #503-fanout: shed before spending any bytes on ingestion when the process
-  // is under genuine critical resource pressure. No-op for every controller a
-  // test constructs directly (default severity is always "normal").
-  if (controller.pressureSeverity() === "critical") {
-    controller.recordShed("resource_pressure", sessionId);
-    return { admit: false, response: resourcePressureRejectionResponse() };
+  // Shed before ingestion or capacity waits when local pressure reaches this request's class.
+  const priority = resolveRequestPriorityClass(request);
+  if (shouldShedForResourcePressure(controller.pressureSeverity(priority), priority)) {
+    const background = priority === "background";
+    if (background) recordBackgroundPressureShed();
+    else controller.recordShed("resource_pressure", sessionId);
+    return { admit: false, response: resourcePressureRejectionResponse(background) };
   }
 
   if (contentLength !== null && contentLength > hardMaxBytes) {

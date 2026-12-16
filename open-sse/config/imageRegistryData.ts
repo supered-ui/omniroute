@@ -11,6 +11,7 @@ import { KIE_IMAGE_MODELS } from "./providers/registry/kie/imageModels.ts";
 import { MAGNIFIC_IMAGE_PROVIDER } from "./providers/registry/magnific/index.ts";
 import { STABILITY_AI_IMAGE_MODELS } from "./providers/registry/stability-ai/imageModels.ts";
 import { CHEAPERINFERENCE_IMAGE_PROVIDER } from "./providers/registry/cheaperinference/imageModels.ts";
+import { MARTLLM_IMAGE_PROVIDER } from "./providers/registry/martllm/imageModels.ts";
 import {
   ADOBE_FIREFLY_IMAGE_ROUTING_ALIASES,
   toRegistryImageModels,
@@ -123,6 +124,12 @@ export const XAI_SUBSCRIPTION_IMAGE_PROVIDERS: Record<string, ImageProviderConfi
 };
 
 export const IMAGE_MODEL_ALIASES: Record<string, ImageModelAliasEntry> = {
+  "gpt-image-2.6-sunburst": {
+    provider: "codex",
+    model: "gpt-image-2.6-sunburst",
+    name: "GPT Image 2.6 Sunburst (Codex)",
+    listInCatalog: false,
+  },
   "gemini-3.1-flash-image-preview": {
     provider: "antigravity",
     model: "gemini-3.1-flash-image",
@@ -254,9 +261,19 @@ export const IMAGE_PROVIDERS: Record<string, ImageProviderConfig> = {
     format: "openai", // native OpenAI format
     models: [
       { id: "dall-e-3", name: "DALL·E 3" },
-      { id: "gpt-image-2", name: "GPT Image 2" },
-      { id: "gpt-image-1.5", name: "GPT Image 1.5" },
-      { id: "gpt-image-1-mini", name: "GPT Image 1 Mini" },
+      { id: "gpt-image-2", name: "GPT Image 2", inputModalities: ["text", "image"] },
+      { id: "gpt-image-1.5", name: "GPT Image 1.5", inputModalities: ["text", "image"] },
+      { id: "gpt-image-1-mini", name: "GPT Image 1 Mini", inputModalities: ["text", "image"] },
+      {
+        id: "gpt-image-2.6-flare",
+        name: "GPT Image 2.6 Flare",
+        inputModalities: ["text", "image"],
+      },
+      {
+        id: "gpt-image-2.6-sunburst",
+        name: "GPT Image 2.6 Sunburst",
+        inputModalities: ["text", "image"],
+      },
     ],
     supportedSizes: ["1024x1024", "1024x1792", "1792x1024"],
   },
@@ -1037,9 +1054,9 @@ export const IMAGE_PROVIDERS: Record<string, ImageProviderConfig> = {
     ],
     supportedSizes: ["1024x1024", "768x768", "512x512"],
   },
-  // Last on purpose: bare model ids resolve first-wins, so RenderHour's ids never shadow
-  // an earlier provider's. Address them as renderhour/<model>.
+  // Append new catalogs so bare ids keep resolving to existing providers first.
   renderhour: RENDERHOUR_IMAGE_PROVIDER,
+  martllm: MARTLLM_IMAGE_PROVIDER,
 };
 
 /**
